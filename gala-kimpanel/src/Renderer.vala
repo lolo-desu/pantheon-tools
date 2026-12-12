@@ -133,15 +133,31 @@ namespace GalaKimpanel {
             var opts = new Cairo.FontOptions ();
             opts.set_antialias (Cairo.Antialias.GRAY);
             opts.set_hint_style (Cairo.HintStyle.SLIGHT);
-            opts.set_hint_metrics (Cairo.HintMetrics.OFF);
+            opts.set_hint_metrics (Cairo.HintMetrics.ON);
             cr.set_font_options (opts);
         }
 
-        public static LayoutResult compute_layout (PanelState state) {
-            var res = new LayoutResult ();
+        private static double snap_px (double val, double scale) {
+            if (scale <= 0.0) {
+                return Math.round (val);
+            }
+            return Math.round (val * scale) / scale;
+        }
 
-            // Scratch 1x1 surface for exact Pango font metric measurement
+        private static double crisp_stroke_width (double scale) {
+            double s = (scale > 0.0) ? scale : 1.0;
+            // Exact 1 physical px on 1.0x..1.5x, exact 2 physical px on 2.0x
+            double phys_px = (s >= 1.75) ? Math.round (s) : 1.0;
+            return phys_px / s;
+        }
+
+        public static LayoutResult compute_layout (PanelState state, double scale = 1.0) {
+            var res = new LayoutResult ();
+            double eff_scale = (scale > 0.0) ? scale : 1.0;
+
+            // Scratch 1x1 surface configured at exact output device scale for Pango metrics
             var scratch_surf = new Cairo.ImageSurface (Cairo.Format.ARGB32, 1, 1);
+            scratch_surf.set_device_scale (eff_scale, eff_scale);
             var cr = new Cairo.Context (scratch_surf);
             apply_crisp_font_options (cr);
 
@@ -493,8 +509,11 @@ namespace GalaKimpanel {
             cr.restore ();
         }
 
-        public static void render (Cairo.Context cr, LayoutResult layout, PanelState state) {
+        public static void render (Cairo.Context cr, LayoutResult layout, PanelState state, double scale = 1.0) {
             var pal = ThemePalette.for_scheme (state.dark_mode);
+            double eff_scale = (scale > 0.0) ? scale : 1.0;
+            double sw = crisp_stroke_width (eff_scale);
+            double half_sw = sw * 0.5;
             apply_crisp_font_options (cr);
 
             // 1. Clear surface to fully transparent
@@ -506,46 +525,52 @@ namespace GalaKimpanel {
             int buf_w = (int) Math.ceil (layout.total_w);
             int buf_h = (int) Math.ceil (layout.total_h);
 
+            double card_x = snap_px (layout.card_x, eff_scale);
+            double card_y = snap_px (layout.card_y, eff_scale);
+            double card_w = snap_px (layout.card_x + layout.card_w, eff_scale) - card_x;
+            double card_h = snap_px (layout.card_y + layout.card_h, eff_scale) - card_y;
+
             // 2. Dual-layer soft drop shadow matching panel.svg feDropShadow
             draw_gaussian_shadow (
                 cr, buf_w, buf_h,
-                layout.card_x, layout.card_y, layout.card_w, layout.card_h,
+                card_x, card_y, card_w, card_h,
                 ThemePalette.CARD_RADIUS,
                 ThemePalette.AMBIENT_DY, ThemePalette.AMBIENT_SIGMA, pal.shadow_ambient_alpha
             );
             draw_gaussian_shadow (
                 cr, buf_w, buf_h,
-                layout.card_x, layout.card_y, layout.card_w, layout.card_h,
+                card_x, card_y, card_w, card_h,
                 ThemePalette.CARD_RADIUS,
                 ThemePalette.CONTACT_DY, ThemePalette.CONTACT_SIGMA, pal.shadow_contact_alpha
             );
 
             // 3. Card body fill (vertical gradient, rx=11)
             var bg_pat = new Cairo.Pattern.linear (
-                0.0, layout.card_y,
-                0.0, layout.card_y + layout.card_h
+                0.0, card_y,
+                0.0, card_y + card_h
             );
             bg_pat.add_color_stop_rgba (0.0, pal.card_bg_top.r, pal.card_bg_top.g, pal.card_bg_top.b, pal.card_bg_top.a);
             bg_pat.add_color_stop_rgba (1.0, pal.card_bg_bottom.r, pal.card_bg_bottom.g, pal.card_bg_bottom.b, pal.card_bg_bottom.a);
-            rounded_rect_path (cr, layout.card_x, layout.card_y, layout.card_w, layout.card_h, ThemePalette.CARD_RADIUS);
+            rounded_rect_path (cr, card_x, card_y, card_w, card_h, ThemePalette.CARD_RADIUS);
             cr.set_source (bg_pat);
             cr.fill ();
 
-            // 4. Card outer 1px border (+0.5px crisp, rx=10.5)
+            // 4. Card outer 1-physical-px crisp border
             rounded_rect_path (
                 cr,
-                layout.card_x + 0.5, layout.card_y + 0.5,
-                layout.card_w - 1.0, layout.card_h - 1.0,
-                ThemePalette.CARD_RADIUS - 0.5
+                card_x + half_sw, card_y + half_sw,
+                card_w - sw, card_h - sw,
+                ThemePalette.CARD_RADIUS - half_sw
             );
             pal.card_border.apply (cr);
-            cr.set_line_width (1.0);
+            cr.set_line_width (sw);
             cr.stroke ();
 
-            // 5. Card inner 1px specular bevel (+1.5px crisp, rx=9.5)
+            // 5. Card inner 1-physical-px specular bevel
+            double bevel_in = sw + half_sw;
             var bevel_pat = new Cairo.Pattern.linear (
-                0.0, layout.card_y + 1.5,
-                0.0, layout.card_y + layout.card_h - 1.5
+                0.0, card_y + bevel_in,
+                0.0, card_y + card_h - bevel_in
             );
             bevel_pat.add_color_stop_rgba (0.00, pal.card_bevel_top.r, pal.card_bevel_top.g, pal.card_bevel_top.b, pal.card_bevel_top.a);
             bevel_pat.add_color_stop_rgba (0.14, pal.card_bevel_mid.r, pal.card_bevel_mid.g, pal.card_bevel_mid.b, pal.card_bevel_mid.a);
@@ -553,12 +578,12 @@ namespace GalaKimpanel {
             bevel_pat.add_color_stop_rgba (1.00, pal.card_bevel_bottom.r, pal.card_bevel_bottom.g, pal.card_bevel_bottom.b, pal.card_bevel_bottom.a);
             rounded_rect_path (
                 cr,
-                layout.card_x + 1.5, layout.card_y + 1.5,
-                layout.card_w - 3.0, layout.card_h - 3.0,
-                ThemePalette.CARD_RADIUS - 1.5
+                card_x + bevel_in, card_y + bevel_in,
+                card_w - 3.0 * sw, card_h - 3.0 * sw,
+                ThemePalette.CARD_RADIUS - bevel_in
             );
             cr.set_source (bevel_pat);
-            cr.set_line_width (1.0);
+            cr.set_line_width (sw);
             cr.stroke ();
 
             // 6. Upper Preedit / Aux row (Two-line mode)
@@ -569,21 +594,23 @@ namespace GalaKimpanel {
                 } else {
                     pal.aux_color.apply (cr);
                 }
-                cr.move_to (layout.upper_x, layout.upper_y);
+                double ux = snap_px (layout.upper_x, eff_scale);
+                double uy = snap_px (layout.upper_y, eff_scale);
+                cr.move_to (ux, uy);
                 Pango.cairo_show_layout (cr, u_layout);
 
                 // Crisp preedit caret beam
                 if (layout.upper_is_preedit && layout.upper_caret_byte >= 0) {
                     Pango.Rectangle strong_pos, weak_pos;
                     u_layout.get_cursor_pos (layout.upper_caret_byte, out strong_pos, out weak_pos);
-                    double cx = layout.upper_x + (double) strong_pos.x / (double) Pango.SCALE;
-                    double cy = layout.upper_y + (double) strong_pos.y / (double) Pango.SCALE;
+                    double cx = snap_px (ux + (double) strong_pos.x / (double) Pango.SCALE, eff_scale);
+                    double cy = snap_px (uy + (double) strong_pos.y / (double) Pango.SCALE, eff_scale);
                     double ch = (double) strong_pos.height / (double) Pango.SCALE;
                     cr.save ();
                     pal.preedit_color.apply (cr);
-                    cr.set_line_width (1.2);
-                    cr.move_to (Math.round (cx) + 0.5, cy + 1.0);
-                    cr.line_to (Math.round (cx) + 0.5, cy + ch - 1.0);
+                    cr.set_line_width (sw);
+                    cr.move_to (cx + half_sw, cy + 1.0);
+                    cr.line_to (cx + half_sw, cy + ch - 1.0);
                     cr.stroke ();
                     cr.restore ();
                 }
@@ -595,31 +622,36 @@ namespace GalaKimpanel {
                 bool selected = (i == state.cursor_index);
                 bool hovered = (!selected && i == state.hovered_candidate);
 
+                double ix = snap_px (item.rect.x, eff_scale);
+                double iy = snap_px (item.rect.y, eff_scale);
+                double iw = snap_px (item.rect.x + item.rect.w, eff_scale) - ix;
+                double ih = snap_px (item.rect.y + item.rect.h, eff_scale) - iy;
+
                 if (selected) {
-                    // Blueberry pill vertical gradient fill + border (+0.5px, rx=4.5 -> outer R5)
+                    // Blueberry pill vertical gradient fill + exact physical-pixel border
                     var hl_pat = new Cairo.Pattern.linear (
-                        0.0, item.rect.y + 0.5,
-                        0.0, item.rect.y + item.rect.h - 0.5
+                        0.0, iy + half_sw,
+                        0.0, iy + ih - half_sw
                     );
                     hl_pat.add_color_stop_rgba (0.0, pal.pill_bg_top.r, pal.pill_bg_top.g, pal.pill_bg_top.b, pal.pill_bg_top.a);
                     hl_pat.add_color_stop_rgba (1.0, pal.pill_bg_bottom.r, pal.pill_bg_bottom.g, pal.pill_bg_bottom.b, pal.pill_bg_bottom.a);
 
                     rounded_rect_path (
                         cr,
-                        item.rect.x + 0.5, item.rect.y + 0.5,
-                        item.rect.w - 1.0, item.rect.h - 1.0,
-                        ThemePalette.PILL_RADIUS - 0.5
+                        ix + half_sw, iy + half_sw,
+                        iw - sw, ih - sw,
+                        ThemePalette.PILL_RADIUS - half_sw
                     );
                     cr.set_source (hl_pat);
                     cr.fill_preserve ();
                     pal.pill_border.apply (cr);
-                    cr.set_line_width (1.0);
+                    cr.set_line_width (sw);
                     cr.stroke ();
 
-                    // Pill inner 1px specular bevel (+1.5px, rx=3.5)
+                    // Pill inner 1-physical-px specular bevel
                     var hl_bevel = new Cairo.Pattern.linear (
-                        0.0, item.rect.y + 1.5,
-                        0.0, item.rect.y + item.rect.h - 1.5
+                        0.0, iy + bevel_in,
+                        0.0, iy + ih - bevel_in
                     );
                     hl_bevel.add_color_stop_rgba (0.00, pal.pill_bevel_top.r, pal.pill_bevel_top.g, pal.pill_bevel_top.b, pal.pill_bevel_top.a);
                     hl_bevel.add_color_stop_rgba (0.18, pal.pill_bevel_mid.r, pal.pill_bevel_mid.g, pal.pill_bevel_mid.b, pal.pill_bevel_mid.a);
@@ -627,31 +659,31 @@ namespace GalaKimpanel {
                     hl_bevel.add_color_stop_rgba (1.00, pal.pill_bevel_bottom.r, pal.pill_bevel_bottom.g, pal.pill_bevel_bottom.b, pal.pill_bevel_bottom.a);
                     rounded_rect_path (
                         cr,
-                        item.rect.x + 1.5, item.rect.y + 1.5,
-                        item.rect.w - 3.0, item.rect.h - 3.0,
-                        ThemePalette.PILL_RADIUS - 1.5
+                        ix + bevel_in, iy + bevel_in,
+                        iw - 3.0 * sw, ih - 3.0 * sw,
+                        ThemePalette.PILL_RADIUS - bevel_in
                     );
                     cr.set_source (hl_bevel);
-                    cr.set_line_width (1.0);
+                    cr.set_line_width (sw);
                     cr.stroke ();
                 } else if (hovered) {
                     rounded_rect_path (
                         cr,
-                        item.rect.x, item.rect.y,
-                        item.rect.w, item.rect.h,
+                        ix, iy,
+                        iw, ih,
                         ThemePalette.PILL_RADIUS
                     );
                     pal.hover_bg.apply (cr);
                     cr.fill ();
                 }
 
-                // Baseline-aligned label + candidate text
-                double tx = item.rect.x + ThemePalette.TEXT_PAD_X;
-                double text_y = item.rect.y + (item.rect.h - item.text_h) * 0.5;
+                // Baseline-aligned label + candidate text snapped to physical pixels
+                double tx = snap_px (ix + ThemePalette.TEXT_PAD_X, eff_scale);
+                double text_y = snap_px (iy + (ih - item.text_h) * 0.5, eff_scale);
 
                 if (item.label.length > 0) {
                     var ll = create_layout (cr, layout.label_font, item.label);
-                    double label_y = text_y + (item.text_baseline - item.label_baseline);
+                    double label_y = snap_px (text_y + (item.text_baseline - item.label_baseline), eff_scale);
                     if (selected) {
                         pal.selected_label.apply (cr);
                     } else {
@@ -659,7 +691,7 @@ namespace GalaKimpanel {
                     }
                     cr.move_to (tx, label_y);
                     Pango.cairo_show_layout (cr, ll);
-                    tx += item.label_w + ThemePalette.LABEL_GAP;
+                    tx = snap_px (tx + item.label_w + ThemePalette.LABEL_GAP, eff_scale);
                 }
 
                 var tl = create_layout (cr, layout.base_font, item.text);

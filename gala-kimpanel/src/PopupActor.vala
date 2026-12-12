@@ -15,8 +15,10 @@ namespace GalaKimpanel {
         private LayoutResult? current_layout = null;
 
         private float current_scale = 1.0f;
+        private float canvas_scale = 0.0f;
         private int canvas_w = 0;
         private int canvas_h = 0;
+        private int active_mon_idx = -1;
 
         // Latest caret / spot rectangle from Fcitx5
         private int spot_x = 0;
@@ -41,18 +43,65 @@ namespace GalaKimpanel {
             reactive = true;
             visible = false;
 
+            // Texture is always rendered at exact 1:1 monitor physical pixels and
+            // positioned on exact physical-pixel-aligned logical coordinates, so
+            // NEAREST guarantees zero OpenGL bilinear softening.
+            set_content_scaling_filters (Clutter.ScalingFilter.NEAREST, Clutter.ScalingFilter.NEAREST);
+
             canvas = new Gala.Drawing.Canvas ();
             canvas.draw.connect (on_canvas_draw);
             content = canvas;
         }
 
+        private int resolve_monitor_for_spot (Mtk.Rectangle spot) {
+            unowned Meta.Display display = wm.get_display ();
+            int sh = spot.height > 0 ? spot.height : 20;
+            int sy = spot.height > 0 ? spot.y : spot.y - 20;
+            Mtk.Rectangle query_rect = {
+                spot.x,
+                sy,
+                spot.width > 0 ? spot.width : 1,
+                sh
+            };
+            int mon_idx = display.get_monitor_index_for_rect (query_rect);
+            if (mon_idx < 0) {
+                mon_idx = display.get_current_monitor ();
+            }
+            if (mon_idx < 0) {
+                mon_idx = display.get_primary_monitor ();
+            }
+            return mon_idx;
+        }
+
+        // Always query Mutter's exact fractional monitor scale (e.g. 1.25f).
+        // NEVER use Clutter.Actor.get_resource_scale(), which calls ceilf() in
+        // Mutter 51 (returning 2.0f on a 1.25x monitor and causing 0.625x blur!).
+        private float resolve_monitor_scale (int mon_idx) {
+            unowned Meta.Display display = wm.get_display ();
+            int idx = mon_idx;
+            if (idx < 0) {
+                idx = display.get_current_monitor ();
+            }
+            if (idx < 0) {
+                idx = display.get_primary_monitor ();
+            }
+            if (idx >= 0) {
+                float ms = display.get_monitor_scale (idx);
+                if (ms > 0.0f) {
+                    return ms;
+                }
+            }
+            return 1.0f;
+        }
+
         public override void resource_scale_changed () {
-            float rs = get_resource_scale ();
-            if (rs > 0.0f && Math.fabsf (rs - current_scale) > 0.001f) {
-                current_scale = rs;
-                if (visible && current_layout != null) {
-                    apply_canvas_geometry ();
-                    canvas.invalidate ();
+            // Re-sync from Mutter's true fractional monitor scale rather than
+            // Clutter's ceilf() resource scale so 1.25x never gets clobbered to 2.0x.
+            float ms = resolve_monitor_scale (active_mon_idx);
+            if (ms > 0.0f && Math.fabsf (ms - current_scale) > 0.001f) {
+                current_scale = ms;
+                if (visible && state.is_visible ()) {
+                    sync_from_state ();
                 }
             }
         }
@@ -67,7 +116,20 @@ namespace GalaKimpanel {
             has_spot = true;
 
             if (visible && current_layout != null) {
-                reposition ();
+                Mtk.Rectangle spot = resolve_stage_spot_rect ();
+                int mon_idx = resolve_monitor_for_spot (spot);
+                float target_scale = resolve_monitor_scale (mon_idx);
+                if (Math.fabsf (target_scale - current_scale) > 0.001f) {
+                    current_scale = target_scale;
+                    current_layout = PanelRenderer.compute_layout (state, (double) current_scale);
+                    reposition_with_spot (spot, mon_idx);
+                    if (!apply_canvas_geometry ()) {
+                        canvas.invalidate ();
+                    }
+                    queue_redraw ();
+                } else {
+                    reposition_with_spot (spot, mon_idx);
+                }
             }
         }
 
@@ -77,9 +139,13 @@ namespace GalaKimpanel {
                 return;
             }
 
-            current_layout = PanelRenderer.compute_layout (state);
-            reposition ();
-            apply_canvas_geometry ();
+            Mtk.Rectangle spot = resolve_stage_spot_rect ();
+            int mon_idx = resolve_monitor_for_spot (spot);
+            current_scale = resolve_monitor_scale (mon_idx);
+
+            current_layout = PanelRenderer.compute_layout (state, (double) current_scale);
+            reposition_with_spot (spot, mon_idx);
+            bool already_drawn = apply_canvas_geometry ();
 
             bool was_visible = visible;
             visible = true;
@@ -88,7 +154,9 @@ namespace GalaKimpanel {
                 parent.set_child_above_sibling (this, null);
             }
 
-            canvas.invalidate ();
+            if (!already_drawn) {
+                canvas.invalidate ();
+            }
             queue_redraw ();
 
             if (!was_visible) {
@@ -135,21 +203,41 @@ namespace GalaKimpanel {
             return rem == 0 ? val : val + (quantum - rem);
         }
 
-        private void apply_canvas_geometry () {
+        private static int snap_nearest (int val, int quantum) {
+            if (quantum <= 1) {
+                return val;
+            }
+            return (int) Math.round ((double) val / (double) quantum) * quantum;
+        }
+
+        private bool apply_canvas_geometry () {
             if (current_layout == null) {
-                return;
+                return false;
             }
             int quantum = scale_alignment_quantum (current_scale);
             int w = align_up ((int) Math.ceil (current_layout.total_w), quantum);
             int h = align_up ((int) Math.ceil (current_layout.total_h), quantum);
 
-            canvas.set_scale_factor (current_scale);
-            if (w != canvas_w || h != canvas_h) {
+            bool scale_changed = Math.fabsf (current_scale - canvas_scale) > 0.001f;
+            bool size_changed = (w != canvas_w || h != canvas_h);
+            bool already_drawn = false;
+
+            if (scale_changed) {
+                bool had_size = (canvas_w > 0 && canvas_h > 0);
+                canvas_scale = current_scale;
+                canvas.set_scale_factor (current_scale);
+                if (had_size && !size_changed) {
+                    already_drawn = true;
+                }
+            }
+            if (size_changed) {
                 canvas_w = w;
                 canvas_h = h;
                 set_size ((float) w, (float) h);
                 canvas.set_size (w, h);
+                already_drawn = true;
             }
+            return already_drawn;
         }
 
         private Mtk.Rectangle resolve_stage_spot_rect () {
@@ -205,12 +293,12 @@ namespace GalaKimpanel {
             return abs_rect;
         }
 
-        private void reposition () {
+        private void reposition_with_spot (Mtk.Rectangle spot, int mon_idx) {
             if (current_layout == null) {
                 return;
             }
             unowned Meta.Display display = wm.get_display ();
-            Mtk.Rectangle spot = resolve_stage_spot_rect ();
+            active_mon_idx = mon_idx;
 
             int sx = spot.x;
             int sy = spot.y;
@@ -220,28 +308,7 @@ namespace GalaKimpanel {
                 sy -= 20;
             }
 
-            // Determine active monitor and its exact native fractional scale
-            Mtk.Rectangle query_rect = {
-                sx,
-                sy,
-                spot.width > 0 ? spot.width : 1,
-                sh
-            };
-            int mon_idx = display.get_monitor_index_for_rect (query_rect);
-            if (mon_idx < 0) {
-                mon_idx = display.get_current_monitor ();
-            }
-            if (mon_idx < 0) {
-                mon_idx = display.get_primary_monitor ();
-            }
-
             Mtk.Rectangle mon = display.get_monitor_geometry (mon_idx);
-            float mon_scale = display.get_monitor_scale (mon_idx);
-            float res_scale = get_resource_scale ();
-            float target_scale = (mon_scale > 0.0f) ? mon_scale : (res_scale > 0.0f ? res_scale : 1.0f);
-            if (Math.fabsf (target_scale - current_scale) > 0.001f) {
-                current_scale = target_scale;
-            }
 
             double card_w = current_layout.card_w;
             double card_h = current_layout.card_h;
@@ -279,9 +346,14 @@ namespace GalaKimpanel {
                 card_y = card_y.clamp (min_y, max_y);
             }
 
-            // Offset by shadow margin so the visible card border lands at (card_x, card_y)
-            float actor_x = (float) Math.round (card_x - ThemePalette.SHADOW_LEFT);
-            float actor_y = (float) Math.round (card_y - ThemePalette.SHADOW_TOP);
+            // Snap actor origin relative to monitor origin onto an exact
+            // scale-alignment quantum (e.g. multiple of 4px at 1.25x => exact
+            // integer physical pixel 5n, zero subpixel sampling blur).
+            int quantum = scale_alignment_quantum (current_scale);
+            int rel_x = (int) Math.round ((card_x - ThemePalette.SHADOW_LEFT) - (double) mon.x);
+            int rel_y = (int) Math.round ((card_y - ThemePalette.SHADOW_TOP) - (double) mon.y);
+            float actor_x = (float) (mon.x + snap_nearest (rel_x, quantum));
+            float actor_y = (float) (mon.y + snap_nearest (rel_y, quantum));
             set_position (actor_x, actor_y);
         }
 
@@ -289,7 +361,7 @@ namespace GalaKimpanel {
             if (current_layout == null) {
                 return;
             }
-            PanelRenderer.render (cr, current_layout, state);
+            PanelRenderer.render (cr, current_layout, state, (double) current_scale);
         }
 
         private bool event_to_local (Clutter.Event event, out float lx, out float ly) {

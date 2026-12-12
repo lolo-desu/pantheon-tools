@@ -61,10 +61,10 @@ namespace GalaKimpanel {
         var st_single_dark = make_sample_state (true, false);
         var st_two_dark = make_sample_state (true, true);
 
-        var lay_sl = PanelRenderer.compute_layout (st_single_light);
-        var lay_tl = PanelRenderer.compute_layout (st_two_light);
-        var lay_sd = PanelRenderer.compute_layout (st_single_dark);
-        var lay_td = PanelRenderer.compute_layout (st_two_dark);
+        var lay_sl = PanelRenderer.compute_layout (st_single_light, scale);
+        var lay_tl = PanelRenderer.compute_layout (st_two_light, scale);
+        var lay_sd = PanelRenderer.compute_layout (st_single_dark, scale);
+        var lay_td = PanelRenderer.compute_layout (st_two_dark, scale);
 
         double col_w = Math.fmax (
             Math.fmax (lay_sl.total_w, lay_tl.total_w),
@@ -152,7 +152,7 @@ namespace GalaKimpanel {
         var card_surf = new Cairo.ImageSurface (Cairo.Format.ARGB32, pw, ph);
         card_surf.set_device_scale (scale, scale);
         var ccr = new Cairo.Context (card_surf);
-        PanelRenderer.render (ccr, layout, state);
+        PanelRenderer.render (ccr, layout, state, scale);
 
         dst.save ();
         dst.set_source_surface (card_surf, x, y);

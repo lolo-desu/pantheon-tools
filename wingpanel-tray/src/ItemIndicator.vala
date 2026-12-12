@@ -6,6 +6,148 @@
  */
 
 namespace Tray {
+    internal class UserIconTheme : Object {
+        private static UserIconTheme? instance = null;
+
+        public signal void changed ();
+
+        private GLib.Settings? iface_settings = null;
+        private Gtk.IconTheme custom_theme;
+        private string active_theme_name = "";
+
+        private UserIconTheme () {
+            custom_theme = new Gtk.IconTheme ();
+
+            unowned var schema_source = SettingsSchemaSource.get_default ();
+            if (schema_source != null) {
+                var schema = schema_source.lookup ("org.gnome.desktop.interface", true);
+                if (schema != null && schema.has_key ("icon-theme")) {
+                    iface_settings = new GLib.Settings ("org.gnome.desktop.interface");
+                    iface_settings.changed["icon-theme"].connect (() => {
+                        sync_theme_name ();
+                        changed ();
+                    });
+                }
+            }
+
+            sync_theme_name ();
+        }
+
+        public static UserIconTheme get_default () {
+            if (instance == null) {
+                instance = new UserIconTheme ();
+            }
+            return instance;
+        }
+
+        private void sync_theme_name () {
+            string name = "";
+            if (iface_settings != null) {
+                name = iface_settings.get_string ("icon-theme").strip ();
+            }
+            if (name == "") {
+                unowned var display = Gdk.Display.get_default ();
+                if (display != null) {
+                    name = Gtk.IconTheme.get_for_display (display).theme_name;
+                }
+            }
+            if (name != "" && name != active_theme_name) {
+                active_theme_name = name;
+                custom_theme.set_theme_name (name);
+            }
+        }
+
+        private bool lookup_in_theme (
+            Gtk.Image image,
+            string icon_name,
+            int pixel_size,
+            int scale,
+            bool prefer_symbolic
+        ) {
+            unowned var display = Gdk.Display.get_default ();
+            Gtk.IconTheme? display_theme = display != null ? Gtk.IconTheme.get_for_display (display) : null;
+            bool wingpanel_overrode_theme = (
+                display_theme != null &&
+                active_theme_name != "" &&
+                display_theme.theme_name != active_theme_name
+            );
+
+            // 1. Check user's configured GSettings icon theme first (e.g. elementary-pantheon-milo)
+            //    since io.elementary.wingpanel hardcodes gtk-icon-theme-name="elementary".
+            if (wingpanel_overrode_theme) {
+                if (prefer_symbolic && !icon_name.has_suffix ("-symbolic") && custom_theme.has_icon (icon_name + "-symbolic")) {
+                    var p = custom_theme.lookup_icon (
+                        icon_name + "-symbolic",
+                        null,
+                        pixel_size,
+                        scale,
+                        Gtk.TextDirection.NONE,
+                        Gtk.IconLookupFlags.FORCE_SYMBOLIC
+                    );
+                    if (p != null) {
+                        image.set_from_paintable (p);
+                        return true;
+                    }
+                }
+                if (custom_theme.has_icon (icon_name)) {
+                    var flags = icon_name.has_suffix ("-symbolic")
+                        ? Gtk.IconLookupFlags.FORCE_SYMBOLIC
+                        : Gtk.IconLookupFlags.NONE;
+                    var p = custom_theme.lookup_icon (
+                        icon_name,
+                        null,
+                        pixel_size,
+                        scale,
+                        Gtk.TextDirection.NONE,
+                        flags
+                    );
+                    if (p != null) {
+                        image.set_from_paintable (p);
+                        return true;
+                    }
+                }
+            }
+
+            // 2. Standard display IconTheme lookup
+            if (display_theme != null) {
+                if (prefer_symbolic && !icon_name.has_suffix ("-symbolic") && display_theme.has_icon (icon_name + "-symbolic")) {
+                    image.set_from_icon_name (icon_name + "-symbolic");
+                    return true;
+                }
+                if (display_theme.has_icon (icon_name)) {
+                    image.set_from_icon_name (icon_name);
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public bool apply_to_image (
+            Gtk.Image image,
+            string name,
+            int pixel_size,
+            int scale,
+            bool is_fcitx,
+            bool prefer_symbolic = true
+        ) {
+            if (name == "") {
+                return false;
+            }
+            int eff_scale = scale >= 1 ? scale : 1;
+
+            // Prefer dedicated Pantheon symbolic English keycap [A] for Fcitx keyboard mode
+            // without overriding generic input-keyboard-symbolic in Settings/apps.
+            if (is_fcitx && (name == "input-keyboard-symbolic" || name == "input-keyboard")) {
+                if (lookup_in_theme (image, "fcitx-kbd-symbolic", pixel_size, eff_scale, true)) {
+                    return true;
+                }
+            }
+
+            return lookup_in_theme (image, name, pixel_size, eff_scale, prefer_symbolic);
+        }
+    }
+
     private class PixmapData : Object {
         public int32 width;
         public int32 height;
@@ -164,6 +306,12 @@ namespace Tray {
                     valign = Gtk.Align.CENTER,
                     halign = Gtk.Align.CENTER
                 };
+                icon_image.notify["scale-factor"].connect (() => {
+                    update_icon ();
+                });
+                UserIconTheme.get_default ().changed.connect (() => {
+                    update_icon ();
+                });
                 display_box.append (icon_image);
 
                 ayatana_label = new Gtk.Label ("") {
@@ -761,29 +909,12 @@ namespace Tray {
                 }
             }
 
-            // 3. System GTK4 IconTheme
+            // 3. User's GSettings IconTheme (bypassing Wingpanel's hardcoded "elementary")
+            //    with fallback to system GTK4 display IconTheme.
             if (name != "") {
-                unowned var display = Gdk.Display.get_default ();
-                if (display != null) {
-                    var theme = Gtk.IconTheme.get_for_display (display);
-                    // Prefer dedicated Pantheon symbolic English keycap for Fcitx keyboard mode
-                    // without overriding generic input-keyboard-symbolic in Settings/apps.
-                    if (item_id == "Fcitx" && (name == "input-keyboard-symbolic" || name == "input-keyboard")) {
-                        if (theme.has_icon ("fcitx-kbd-symbolic")) {
-                            icon_image.set_from_icon_name ("fcitx-kbd-symbolic");
-                            return true;
-                        }
-                    }
-                    // Prefer theme-provided -symbolic variant so Wingpanel CSS recolors cleanly
-                    // on both dark/maximized panels and light translucent panels.
-                    if (!name.has_suffix ("-symbolic") && theme.has_icon (name + "-symbolic")) {
-                        icon_image.set_from_icon_name (name + "-symbolic");
-                        return true;
-                    }
-                    if (theme.has_icon (name)) {
-                        icon_image.set_from_icon_name (name);
-                        return true;
-                    }
+                bool is_fcitx = (item_id == "Fcitx" || item_id.ascii_down ().has_prefix ("fcitx"));
+                if (UserIconTheme.get_default ().apply_to_image (icon_image, name, ICON_PIXEL_SIZE, scale, is_fcitx, true)) {
+                    return true;
                 }
             }
 
