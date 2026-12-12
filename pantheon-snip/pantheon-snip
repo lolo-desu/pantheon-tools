@@ -14,6 +14,10 @@ import sys
 import tempfile
 from urllib.parse import unquote
 
+# pantheon-snip renders a 2D Cairo DrawingArea; using Cairo GSK avoids GTK4's ~130ms
+# Vulkan swapchain init stall between xdg_toplevel.set_fullscreen and Frame 0 commit.
+os.environ.setdefault("GSK_RENDERER", "cairo")
+
 import cairo
 import gi
 
@@ -721,14 +725,10 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         self.mon_geom = mon_geom
         self._ever_entered = False
         self._presented = False
-        self._use_maximize_first = is_primary and is_wayland_display(Gdk.Display.get_default())
-        self._pending_fullscreen = self._use_maximize_first
-        self._fullscreen_promoted = False
 
         self.set_decorated(False)
         self.set_default_size(mon_geom.width, mon_geom.height)
         self.add_css_class("snip-window")
-        self.set_cursor(Gdk.Cursor.new_from_name("crosshair", None))
 
         # Selection state in logical window coordinates
         self.sel: list[float] | None = None  # [x1, y1, x2, y2] normalized
@@ -758,6 +758,7 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         self.drawing_area = Gtk.DrawingArea()
         self.drawing_area.set_hexpand(True)
         self.drawing_area.set_vexpand(True)
+        self.drawing_area.set_cursor_from_name("crosshair")
         self.drawing_area.set_draw_func(self._on_draw)
 
         self.overlay = Gtk.Overlay()
@@ -793,34 +794,15 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         key.connect("key-pressed", self._on_key_pressed)
         self.add_controller(key)
 
-        if self._use_maximize_first:
-            # Start maximized on primary Wayland monitor so wingpanel-interface keeps
-            # Wingpanel solid (.maximized) while Frame 0 initializes, then promote to
-            # fullscreen once mapped & focused (so Gala hides Wingpanel synchronously in 0ms
-            # before Wingpanel can ever flash .translucent).
-            self.maximize()
-        else:
-            self.fullscreen_on_monitor(monitor)
-
-    def _promote_to_fullscreen(self) -> bool:
-        if self.snip_app._quitting:
-            return False
-        self.fullscreen_on_monitor(self.monitor)
-
-        def fallback_clear_pending() -> bool:
-            if self._pending_fullscreen:
-                self._pending_fullscreen = False
-                self.drawing_area.queue_draw()
-            return False
-
-        GLib.timeout_add(120, fallback_clear_pending)
-        return False
+        self.fullscreen_on_monitor(monitor)
 
     def _build_toolbar(self) -> Gtk.Box:
         wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        wrap.set_cursor_from_name("default")
 
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
         bar.add_css_class("snip-popover")
+        bar.set_cursor_from_name("default")
 
         # Group 1: Annotations (crisp 16px elementary symbolic icons)
         self._tool_buttons: dict[str, Gtk.Button] = {}
@@ -836,6 +818,7 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
             btn = Gtk.Button()
             btn.set_child(make_symbolic_tool_icon(tid))
             btn.add_css_class("snip-tool-btn")
+            btn.set_cursor_from_name("pointer")
             btn.set_tooltip_text(tip)
             btn.connect("clicked", lambda _b, t=tid: self._toggle_tool(t))
             bar.append(btn)
@@ -849,6 +832,7 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         self._undo_btn = Gtk.Button()
         self._undo_btn.set_child(Gtk.Image.new_from_icon_name("edit-undo-symbolic"))
         self._undo_btn.add_css_class("snip-tool-btn")
+        self._undo_btn.set_cursor_from_name("pointer")
         self._undo_btn.set_tooltip_text("撤销 (Ctrl+Z)")
         self._undo_btn.set_sensitive(False)
         self._undo_btn.connect("clicked", lambda _b: self._undo())
@@ -862,6 +846,7 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         pin_btn = Gtk.Button()
         pin_btn.set_child(Gtk.Image.new_from_icon_name("view-pin-symbolic"))
         pin_btn.add_css_class("snip-tool-btn")
+        pin_btn.set_cursor_from_name("pointer")
         pin_btn.set_tooltip_text("贴到屏幕 (T)")
         pin_btn.connect("clicked", lambda _b: self._action_pin())
         bar.append(pin_btn)
@@ -869,6 +854,7 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         satty_btn = Gtk.Button()
         satty_btn.set_child(Gtk.Image.new_from_icon_name("document-edit-symbolic"))
         satty_btn.add_css_class("snip-tool-btn")
+        satty_btn.set_cursor_from_name("pointer")
         satty_btn.set_tooltip_text("在 Satty 中高级标注")
         satty_btn.connect("clicked", lambda _b: self._action_satty())
         bar.append(satty_btn)
@@ -876,6 +862,7 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         save_btn = Gtk.Button()
         save_btn.set_child(Gtk.Image.new_from_icon_name("document-save-symbolic"))
         save_btn.add_css_class("snip-tool-btn")
+        save_btn.set_cursor_from_name("pointer")
         save_btn.set_tooltip_text("保存到图片目录 (Ctrl+S)")
         save_btn.connect("clicked", lambda _b: self._action_save())
         bar.append(save_btn)
@@ -888,6 +875,7 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         cancel_btn = Gtk.Button()
         cancel_btn.set_child(Gtk.Image.new_from_icon_name("window-close-symbolic"))
         cancel_btn.add_css_class("snip-btn-cancel")
+        cancel_btn.set_cursor_from_name("pointer")
         cancel_btn.set_tooltip_text("取消 (Esc)")
         cancel_btn.connect("clicked", lambda _b: self.snip_app.quit_all())
         bar.append(cancel_btn)
@@ -903,6 +891,7 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         ok_btn = Gtk.Button()
         ok_btn.set_child(ok_box)
         ok_btn.add_css_class("snip-btn-confirm")
+        ok_btn.set_cursor_from_name("pointer")
         ok_btn.set_tooltip_text("复制到剪贴板 (Enter / 双击)")
         ok_btn.connect("clicked", lambda _b: self._action_copy())
         bar.append(ok_btn)
@@ -910,6 +899,7 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         # Contextual sub-bar (shown only when an annotation tool is active)
         self.subbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
         self.subbar.add_css_class("snip-subbar")
+        self.subbar.set_cursor_from_name("default")
         self.subbar.set_halign(Gtk.Align.START)
         self.subbar.set_visible(False)
 
@@ -922,6 +912,7 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
             sw.set_size_request(18, 18)
             sw.add_css_class("snip-swatch")
             sw.add_css_class(f"snip-swatch-{idx}")
+            sw.set_cursor_from_name("pointer")
             sw.set_tooltip_text(swatch_names[idx])
             if idx == self.color_idx:
                 sw.add_css_class("selected")
@@ -939,6 +930,7 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
             sb = Gtk.Button()
             sb.set_child(make_symbolic_tool_icon(icon_kind))
             sb.add_css_class("snip-stroke-btn")
+            sb.set_cursor_from_name("pointer")
             sb.set_tooltip_text(f"线条粗细：{tip}")
             if idx == self.stroke_idx:
                 sb.add_css_class("active")
@@ -1058,17 +1050,11 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         self._ever_entered = True
         self.mouse_pos = (x, y)
         self.hover_active = True
+        self._update_canvas_cursor(x, y)
         if not self.sel:
             self.drawing_area.queue_draw()
 
-    def _on_motion(self, _ctrl: Gtk.EventControllerMotion, x: float, y: float) -> None:
-        self.mouse_pos = (x, y)
-        self.hover_active = True
-
-        if self.drag_mode:
-            return
-
-        # Update cursor hint
+    def _update_canvas_cursor(self, x: float, y: float) -> None:
         if self.sel and self.tool == "select":
             hit = self._hit_test(x, y)
             cursor_map = {
@@ -1083,15 +1069,25 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
                 "move": "move",
             }
             cname = cursor_map.get(hit, "crosshair")
-            self.set_cursor(Gdk.Cursor.new_from_name(cname, None))
+            self.drawing_area.set_cursor_from_name(cname)
         else:
-            self.set_cursor(Gdk.Cursor.new_from_name("crosshair", None))
+            self.drawing_area.set_cursor_from_name("crosshair")
+
+    def _on_motion(self, _ctrl: Gtk.EventControllerMotion, x: float, y: float) -> None:
+        self.mouse_pos = (x, y)
+        self.hover_active = True
+
+        if self.drag_mode:
+            return
+
+        self._update_canvas_cursor(x, y)
 
         if not self.sel:
             self.drawing_area.queue_draw()
 
     def _on_leave(self, _ctrl: Gtk.EventControllerMotion) -> None:
         self.hover_active = False
+        self.drawing_area.set_cursor(None)
         if not self.sel:
             self.drawing_area.queue_draw()
         if self._is_primary and not self.drag_mode:
@@ -1234,6 +1230,7 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
     def _start_text_entry(self, x: float, y: float) -> None:
         entry = Gtk.Entry()
         entry.add_css_class("snip-text-entry")
+        entry.set_cursor_from_name("text")
         entry.set_placeholder_text("输入文字，回车确认")
         entry.set_halign(Gtk.Align.START)
         entry.set_valign(Gtk.Align.START)
@@ -1644,22 +1641,6 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
     def _on_draw(self, _area: Gtk.DrawingArea, cr: cairo.Context, w: int, h: int) -> None:
         if w <= 0 or h <= 0:
             return
-        if self._pending_fullscreen:
-            if self._fullscreen_promoted and h >= self.mon_h - 2:
-                self._pending_fullscreen = False
-            else:
-                # Align 1:1 with workarea beneath Wingpanel (zero scrim, zero distortion)
-                # until fullscreen configure completes (~1 frame later).
-                cr.save()
-                cr.translate(0.0, float(h) - float(self.mon_h))
-                cr.scale(float(self.mon_w) / self.img_w, float(self.mon_h) / self.img_h)
-                cr.set_source_surface(self.mon_surf, 0, 0)
-                cr.paint()
-                cr.restore()
-                if not self._fullscreen_promoted:
-                    self._fullscreen_promoted = True
-                    GLib.idle_add(self._promote_to_fullscreen)
-                return
         # 1. Draw frozen desktop image
         cr.save()
         cr.scale(w / self.img_w, h / self.img_h)
