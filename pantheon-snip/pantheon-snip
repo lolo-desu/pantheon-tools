@@ -2,11 +2,13 @@
 """pantheon-snip: Snipaste-style GTK4 multi-monitor screenshot, inline annotation & Pin-to-Screen tool for Pantheon 8 Wayland."""
 
 import argparse
+import atexit
 import datetime
 import fcntl
 import io
 import math
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -17,13 +19,92 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
-from gi.repository import Gdk, Gio, GLib, Gtk
+from gi.repository import Gdk, Gio, GLib, GObject, Gtk
 from PIL import Image
+
+try:
+    gi.require_version("PantheonWayland", "1")
+    from gi.repository import PantheonWayland
+except (ValueError, ImportError):
+    PantheonWayland = None
+
+
+def is_wayland_display(display: Gdk.Display | None) -> bool:
+    if display is None:
+        return False
+    return GObject.type_name(display.__gtype__) == "GdkWaylandDisplay"
+
+
+class GalaAnimationGuard:
+    """Temporarily disables Gala's NORMAL-window open/close animation while mapping or closing the overlay.
+
+    Gala 8.6.2's WindowManager.map() and animate_destroy() always animate Meta.WindowType.NORMAL
+    windows (even fullscreen ones) unless Meta.Prefs.get_gnome_animations() is false
+    (org.gnome.desktop.interface enable-animations). We suppress only across the brief map (~160ms)
+    and close (~60ms) windows and always restore the user's original preference.
+    """
+
+    def __init__(self, active: bool) -> None:
+        self._settings: Gio.Settings | None = None
+        self._orig_enabled = False
+        self._suppressed = False
+        if not active:
+            return
+        src = Gio.SettingsSchemaSource.get_default()
+        if src is None or src.lookup("org.gnome.desktop.interface", True) is None:
+            return
+        try:
+            settings = Gio.Settings.new("org.gnome.desktop.interface")
+            self._orig_enabled = bool(settings.get_boolean("enable-animations"))
+            if self._orig_enabled:
+                self._settings = settings
+                atexit.register(self.restore)
+        except Exception:
+            self._settings = None
+
+    @property
+    def can_suppress(self) -> bool:
+        return self._settings is not None and self._orig_enabled
+
+    @property
+    def is_suppressed(self) -> bool:
+        return self._suppressed
+
+    def suppress(self) -> bool:
+        if not self.can_suppress or self._suppressed:
+            return False
+        assert self._settings is not None
+        try:
+            self._settings.set_boolean("enable-animations", False)
+            Gio.Settings.sync()
+            self._suppressed = True
+            return True
+        except Exception:
+            return False
+
+    def restore(self) -> bool:
+        if self._settings is not None and self._suppressed:
+            try:
+                self._settings.set_boolean("enable-animations", self._orig_enabled)
+                Gio.Settings.sync()
+            except Exception:
+                pass
+            self._suppressed = False
+        return False
+
+
+_SNIP_WINDOW_BASES = (
+    (Gtk.ApplicationWindow, PantheonWayland.ExtendedBehavior)
+    if PantheonWayland is not None
+    else (Gtk.ApplicationWindow,)
+)
 
 
 SNIP_CSS = b"""
 window.snip-window {
     background-color: #000000;
+    border-radius: 0;
+    box-shadow: none;
 }
 .snip-toolbar {
     background-color: rgba(24, 26, 32, 0.94);
@@ -365,7 +446,7 @@ def render_annotation(
         cr.show_text(txt)
 
 
-class SnipOverlayWindow(Gtk.ApplicationWindow):
+class SnipOverlayWindow(*_SNIP_WINDOW_BASES):
     HANDLE_RADIUS = 4.5
     HANDLE_HIT = 10.0
 
@@ -375,6 +456,7 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         monitor: Gdk.Monitor,
         mon_pil: Image.Image,
         mon_geom: Gdk.Rectangle,
+        is_primary: bool = False,
     ):
         super().__init__(application=app, title="Pantheon Snip")
         self.snip_app = app
@@ -384,8 +466,11 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         self.mon_w = mon_geom.width
         self.mon_h = mon_geom.height
         self.img_w, self.img_h = mon_pil.size
+        self._is_primary = is_primary
+        self._pantheon_shell_attached = False
 
         self.set_decorated(False)
+        self.set_default_size(mon_geom.width, mon_geom.height)
         self.add_css_class("snip-window")
         self.set_cursor(Gdk.Cursor.new_from_name("crosshair", None))
 
@@ -431,6 +516,7 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
 
         # Input controllers attached to drawing_area so toolbar clicks don't trigger canvas drag
         motion = Gtk.EventControllerMotion.new()
+        motion.connect("enter", self._on_enter)
         motion.connect("motion", self._on_motion)
         motion.connect("leave", self._on_leave)
         self.drawing_area.add_controller(motion)
@@ -452,6 +538,28 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         self.add_controller(key)
 
         self.fullscreen_on_monitor(monitor)
+        self.connect_after("map", self._on_map)
+
+    def _on_map(self, _widget: Gtk.Widget) -> None:
+        if self._pantheon_shell_attached or PantheonWayland is None:
+            return
+        if not is_wayland_display(self.get_display()):
+            return
+        try:
+            # connect_to_shell() runs wl_display.roundtrip(), ensuring Gala has processed
+            # xdg_toplevel + set_fullscreen before attaching ExtendedBehavior.
+            # make_modal(False) places the overlay in Gala's ModalGroup (strictly above
+            # Wingpanel top bar and Dock on all monitors) and marks it as a shell window
+            # (hidden from Dock & Alt+Tab, blocking panel/hotcorner barriers while snipping).
+            self.connect_to_shell()
+            self.set_keep_above()
+            self.make_centered()
+            self.make_modal(False)
+            self._pantheon_shell_attached = True
+            if self._is_primary:
+                self.focus()
+        except Exception:
+            pass
 
     def _build_toolbar(self) -> Gtk.Box:
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
@@ -638,6 +746,17 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         if x1 <= x <= x2 and y1 <= y <= y2:
             return "move"
         return None
+
+    def _on_enter(self, _ctrl: Gtk.EventControllerMotion, x: float, y: float) -> None:
+        self.mouse_pos = (x, y)
+        self.hover_active = True
+        if self._pantheon_shell_attached and not self.is_active():
+            try:
+                self.focus()
+            except Exception:
+                pass
+        if not self.sel:
+            self.drawing_area.queue_draw()
 
     def _on_motion(self, _ctrl: Gtk.EventControllerMotion, x: float, y: float) -> None:
         self.mouse_pos = (x, y)
@@ -1050,21 +1169,24 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         with os.fdopen(fd, "wb") as f:
             f.write(png_bytes)
         pin_bin = os.path.expanduser("~/.local/bin/pantheon-pin")
-        subprocess.Popen(
-            [
-                pin_bin,
-                tmp_path,
-                "--logical-width",
-                str(lw),
-                "--logical-height",
-                str(lh),
-                "--delete-on-exit",
-            ],
-            start_new_session=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        self.snip_app.quit_all()
+
+        def launch_pin() -> None:
+            subprocess.Popen(
+                [
+                    pin_bin,
+                    tmp_path,
+                    "--logical-width",
+                    str(lw),
+                    "--logical-height",
+                    str(lh),
+                    "--delete-on-exit",
+                ],
+                start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+        self.snip_app.quit_all(post_close_cb=launch_pin)
 
     def _action_satty(self) -> None:
         exported = self._export_cropped_png()
@@ -1074,13 +1196,16 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         fd, tmp_path = tempfile.mkstemp(prefix="pantheon_satty_", suffix=".png")
         with os.fdopen(fd, "wb") as f:
             f.write(png_bytes)
-        subprocess.Popen(
-            ["sh", "-c", f'satty -f "{tmp_path}"; rm -f "{tmp_path}"'],
-            start_new_session=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        self.snip_app.quit_all()
+
+        def launch_satty() -> None:
+            subprocess.Popen(
+                ["sh", "-c", f'satty -f "{tmp_path}"; rm -f "{tmp_path}"'],
+                start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+        self.snip_app.quit_all(post_close_cb=launch_satty)
 
     def _draw_magnifier(self, cr: cairo.Context, w: float, h: float) -> None:
         mx, my = self.mouse_pos
@@ -1282,6 +1407,9 @@ class SnipApp(Gtk.Application):
         )
         self.full_img = full_img
         self.windows_list: list[SnipOverlayWindow] = []
+        self.anim_guard: GalaAnimationGuard | None = None
+        self._restore_timer_id = 0
+        self._quitting = False
 
     def do_activate(self) -> None:
         provider = Gtk.CssProvider()
@@ -1291,6 +1419,14 @@ class SnipApp(Gtk.Application):
         Gtk.StyleContext.add_provider_for_display(
             display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
+
+        self.anim_guard = GalaAnimationGuard(active=is_wayland_display(display))
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                GLib.unix_signal_add(GLib.PRIORITY_HIGH, sig, lambda: (self.quit_all(), False)[1])
+            except Exception:
+                pass
 
         monitors = display.get_monitors()
         n = monitors.get_n_items()
@@ -1306,7 +1442,15 @@ class SnipApp(Gtk.Application):
         sx = img_w / total_w
         sy = img_h / total_h
 
-        for i in range(n):
+        # Present non-primary monitors first and primary monitor (0,0) last so primary gets initial focus
+        primary_idx = 0
+        for i, g in enumerate(geoms):
+            if g.x == min_x and g.y == min_y:
+                primary_idx = i
+                break
+        order = [i for i in range(n) if i != primary_idx] + [primary_idx]
+
+        for i in order:
             m = monitors.get_item(i)
             g = geoms[i]
             cx1 = max(0, min(img_w - 1, int(round((g.x - min_x) * sx))))
@@ -1314,19 +1458,77 @@ class SnipApp(Gtk.Application):
             cx2 = max(cx1 + 1, min(img_w, int(round((g.x - min_x + g.width) * sx))))
             cy2 = max(cy1 + 1, min(img_h, int(round((g.y - min_y + g.height) * sy))))
             mon_pil = self.full_img.crop((cx1, cy1, cx2, cy2))
-            win = SnipOverlayWindow(self, m, mon_pil, g)
+            win = SnipOverlayWindow(self, m, mon_pil, g, is_primary=(i == primary_idx))
             self.windows_list.append(win)
-            win.present()
+
+        def present_all() -> bool:
+            if self._quitting:
+                return False
+            for w in self.windows_list:
+                w.present()
+            display.sync()
+            if self.anim_guard is not None and self.anim_guard.is_suppressed:
+                self._restore_timer_id = GLib.timeout_add(160, self._restore_after_map)
+            return False
+
+        if self.anim_guard.can_suppress and self.anim_guard.suppress():
+            # Give Gala's main loop a brief tick (~25ms) to process the dconf notification
+            # before mapping Frame 0 so Meta.Prefs.get_gnome_animations() is false on map().
+            GLib.timeout_add(25, present_all)
+        else:
+            present_all()
+
+    def _restore_after_map(self) -> bool:
+        self._restore_timer_id = 0
+        if self.anim_guard is not None and not self._quitting:
+            self.anim_guard.restore()
+        return False
 
     def clear_other_selections(self, active: SnipOverlayWindow) -> None:
         for w in self.windows_list:
             if w is not active and w.sel:
                 w.clear_selection()
 
-    def quit_all(self) -> None:
-        for w in list(self.windows_list):
-            w.close()
-        self.quit()
+    def quit_all(self, post_close_cb=None) -> None:
+        if self._quitting:
+            return
+        self._quitting = True
+        if self._restore_timer_id:
+            GLib.source_remove(self._restore_timer_id)
+            self._restore_timer_id = 0
+
+        display = Gdk.Display.get_default()
+
+        def finish_exit() -> bool:
+            if self.anim_guard is not None:
+                self.anim_guard.restore()
+            if post_close_cb is not None:
+                try:
+                    post_close_cb()
+                except Exception:
+                    pass
+            self.quit()
+            return False
+
+        def close_windows() -> bool:
+            for w in list(self.windows_list):
+                w.close()
+            if display is not None:
+                display.sync()
+            if self.anim_guard is not None and self.anim_guard.is_suppressed:
+                GLib.timeout_add(50, finish_exit)
+            else:
+                finish_exit()
+            return False
+
+        if self.anim_guard is not None and self.anim_guard.can_suppress:
+            if self.anim_guard.is_suppressed:
+                close_windows()
+            else:
+                self.anim_guard.suppress()
+                GLib.timeout_add(20, close_windows)
+        else:
+            close_windows()
 
 
 def main() -> int:
@@ -1342,6 +1544,7 @@ def main() -> int:
     except BlockingIOError:
         return 0
 
+    app: SnipApp | None = None
     try:
         if args.image:
             full_img = Image.open(args.image).convert("RGBA")
@@ -1351,6 +1554,8 @@ def main() -> int:
         app = SnipApp(full_img)
         return app.run(None)
     finally:
+        if app is not None and app.anim_guard is not None:
+            app.anim_guard.restore()
         try:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
             lock_f.close()

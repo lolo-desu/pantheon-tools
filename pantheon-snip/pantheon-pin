@@ -12,8 +12,27 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
-from gi.repository import Gdk, Gio, GLib, Gtk
+from gi.repository import Gdk, Gio, GLib, GObject, Gtk
 from PIL import Image
+
+try:
+    gi.require_version("PantheonWayland", "1")
+    from gi.repository import PantheonWayland
+except (ValueError, ImportError):
+    PantheonWayland = None
+
+
+def is_wayland_display(display: Gdk.Display | None) -> bool:
+    if display is None:
+        return False
+    return GObject.type_name(display.__gtype__) == "GdkWaylandDisplay"
+
+
+_PIN_WINDOW_BASES = (
+    (Gtk.ApplicationWindow, PantheonWayland.ExtendedBehavior)
+    if PantheonWayland is not None
+    else (Gtk.ApplicationWindow,)
+)
 
 
 CSS = b"""
@@ -96,7 +115,7 @@ def load_image_bytes(path: str | None) -> bytes | None:
     return None
 
 
-class PinWindow(Gtk.ApplicationWindow):
+class PinWindow(*_PIN_WINDOW_BASES):
     def __init__(self, app: Gtk.Application, png_bytes: bytes, initial_w: int, initial_h: int):
         super().__init__(application=app, title="Pinned Screenshot")
         self.png_bytes = png_bytes
@@ -105,6 +124,7 @@ class PinWindow(Gtk.ApplicationWindow):
         self.zoom = 1.0
         self.opacity_val = 1.0
         self._hud_timeout_id = 0
+        self._keep_above_attached = False
 
         self.set_decorated(False)
         self.set_resizable(False)
@@ -155,6 +175,20 @@ class PinWindow(Gtk.ApplicationWindow):
         key = Gtk.EventControllerKey.new()
         key.connect("key-pressed", self._on_key_pressed)
         self.add_controller(key)
+
+        self.connect_after("map", self._on_map)
+
+    def _on_map(self, _widget: Gtk.Widget) -> None:
+        if self._keep_above_attached or PantheonWayland is None:
+            return
+        if not is_wayland_display(self.get_display()):
+            return
+        try:
+            self.connect_to_shell()
+            self.set_keep_above()
+            self._keep_above_attached = True
+        except Exception:
+            pass
 
     def _apply_size(self) -> None:
         w = max(48, int(round(self.base_w * self.zoom)))
