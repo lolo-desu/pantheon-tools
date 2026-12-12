@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Pantheon 8 Windows-11-Win+V-Style Floating Clipboard Popup (GTK4).
+"""Pantheon 8 Native Clipboard Utility (GTK4 / Granite 7 / elementary stylesheet).
 
-Native elementary OS 8 (io.elementary.stylesheet.blueberry + IBM Plex Sans / SC)
-floating clipboard manager card with single-instance Win+V toggle (debounced
-against dual-daemon launch and key-repeat), instant search, pinned items,
-image thumbnails, full keyboard navigation, focus-loss auto-dismiss, and
-direct auto-paste into the previously focused input field via /dev/uinput.
+First-party elementary OS 8 (io.elementary.stylesheet.blueberry + IBM Plex Sans)
+floating clipboard utility with PantheonWayland.ExtendedBehavior shell integration,
+single-instance Win+V toggle (debounced against dual-daemon launch and key-repeat),
+instant search, pinned/recent grouping, crisp image thumbnails, full keyboard
+navigation, focus-loss auto-dismiss, and direct auto-paste via /dev/uinput.
 """
 
 from __future__ import annotations
@@ -119,19 +119,29 @@ import gi
 gi.require_version("Gdk", "4.0")
 gi.require_version("Gio", "2.0")
 gi.require_version("GLib", "2.0")
+gi.require_version("GObject", "2.0")
 gi.require_version("Gtk", "4.0")
 gi.require_version("Pango", "1.0")
 
-from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango
 
-DATA_DIR = Path.home() / ".local" / "share" / "pantheon-clip"
+try:
+    gi.require_version("PantheonWayland", "1")
+    from gi.repository import PantheonWayland
+except (ValueError, ImportError):
+    PantheonWayland = None
+
+DATA_DIR = Path(
+    os.environ.get("PANTHEON_CLIP_DATA_DIR")
+    or (Path.home() / ".local" / "share" / "pantheon-clip")
+)
 IMAGES_DIR = DATA_DIR / "images"
 HISTORY_FILE = DATA_DIR / "history.json"
 LOCK_FILE = DATA_DIR / ".lock"
 TOGGLE_CLOSE_STAMP = DATA_DIR / ".toggle_closed_at"
 
-WINDOW_WIDTH = 360
-WINDOW_HEIGHT = 480
+WINDOW_WIDTH = 340
+WINDOW_HEIGHT = 460
 
 # Debounce timings (tuned for Gala Wayland + Pantheon dual-daemon / key-repeat)
 TOGGLE_OPEN_DEBOUNCE_SEC = 0.55
@@ -140,11 +150,25 @@ TOGGLE_CLOSE_HOLD_MS = 350
 FOCUS_ARM_STABLE_MS = 600
 FOCUS_DISMISS_VERIFY_MS = 250
 
+
+def is_wayland_display(display: Gdk.Display | None) -> bool:
+    if display is None:
+        return False
+    return GObject.type_name(display.__gtype__) == "GdkWaylandDisplay"
+
+
+_CLIP_WINDOW_BASES = (
+    (Gtk.ApplicationWindow, PantheonWayland.ExtendedBehavior)
+    if PantheonWayland is not None
+    else (Gtk.ApplicationWindow,)
+)
+
+# Minimal CSS overlay: let io.elementary.stylesheet.blueberry drive 90% of
+# colors, radii, entries, separators, flat buttons, and window chrome natively.
 APP_CSS = """
 window.clip-window {
     background-color: @bg_color;
     color: @fg_color;
-    font-family: "IBM Plex Sans", "IBM Plex Sans SC", sans-serif;
 }
 
 headerbar.clip-header {
@@ -152,118 +176,32 @@ headerbar.clip-header {
     background-image: none;
     border-bottom: none;
     box-shadow: none;
-    min-height: 44px;
-    padding: 6px 10px 2px 12px;
+    padding: 8px 10px 8px 14px;
+    min-height: 0;
 }
 
-headerbar.clip-header .clip-title-icon {
-    color: @accent_color_500;
+headerbar.clip-header box.start,
+headerbar.clip-header box.end {
+    margin: 0;
 }
 
-headerbar.clip-header .clip-title-label {
-    font-size: 14px;
-    font-weight: 700;
-    color: @fg_color;
-}
-
-headerbar.clip-header .clip-count-badge {
-    font-size: 10.5px;
-    font-weight: 600;
-    color: alpha(@fg_color, 0.65);
-    background-color: alpha(@fg_color, 0.08);
-    border-radius: 99px;
-    padding: 1px 7px;
-    min-height: 16px;
+headerbar.clip-header entry.search {
+    margin: 0;
 }
 
 headerbar.clip-header button.clip-clear-btn {
-    font-size: 11.5px;
-    font-weight: 500;
-    padding: 3px 10px;
-    min-height: 24px;
-    min-width: 0;
-    border-radius: 7px;
-    background-image: none;
-    background-color: alpha(@fg_color, 0.07);
-    border: 1px solid alpha(@fg_color, 0.11);
-    box-shadow: none;
-    color: alpha(@fg_color, 0.85);
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0;
+    color: alpha(@fg_color, 0.62);
 }
 
 headerbar.clip-header button.clip-clear-btn:hover {
-    background-color: alpha(@error_color, 0.14);
-    border-color: alpha(@error_color, 0.35);
     color: @error_color;
 }
 
 headerbar.clip-header button.clip-clear-btn:disabled {
-    opacity: 0.42;
-}
-
-headerbar.clip-header button.clip-close-btn {
-    min-width: 26px;
-    min-height: 26px;
-    padding: 0;
-    border-radius: 7px;
-    background-image: none;
-    background-color: transparent;
-    border: none;
-    box-shadow: none;
-    color: alpha(@fg_color, 0.65);
-}
-
-headerbar.clip-header button.clip-close-btn:hover {
-    background-color: alpha(@fg_color, 0.10);
-    color: @fg_color;
-}
-
-.clip-search-bar {
-    padding: 4px 12px 8px 12px;
-}
-
-entry.clip-search,
-searchentry.clip-search {
-    min-height: 32px;
-    border-radius: 8px;
-    background-color: @base_color;
-    background-image: none;
-    border: 1px solid alpha(@fg_color, 0.14);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
-    padding: 0 8px;
-    font-size: 12.5px;
-    color: @fg_color;
-}
-
-entry.clip-search:focus-within,
-searchentry.clip-search:focus-within {
-    border-color: @accent_color_500;
-    box-shadow: 0 0 0 2px alpha(@accent_color_500, 0.22);
-}
-
-button.toggle.clip-pin-filter,
-togglebutton.clip-pin-filter {
-    min-width: 32px;
-    min-height: 32px;
-    padding: 0;
-    border-radius: 8px;
-    background-image: none;
-    background-color: @base_color;
-    border: 1px solid alpha(@fg_color, 0.14);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
-    color: alpha(@fg_color, 0.68);
-}
-
-button.toggle.clip-pin-filter:hover,
-togglebutton.clip-pin-filter:hover {
-    border-color: alpha(@accent_color_500, 0.48);
-    color: @accent_color_500;
-}
-
-button.toggle.clip-pin-filter:checked,
-togglebutton.clip-pin-filter:checked {
-    background-color: alpha(@accent_color_500, 0.15);
-    border-color: @accent_color_500;
-    color: @accent_color_500;
+    opacity: 0.34;
 }
 
 scrolledwindow.clip-scroll {
@@ -272,100 +210,111 @@ scrolledwindow.clip-scroll {
 
 list.clip-list {
     background-color: transparent;
-    padding: 2px 0 8px 0;
+    padding: 0;
 }
 
-list.clip-list > row.clip-card {
-    margin: 4px 12px;
-    padding: 9px 9px 8px 12px;
-    border-radius: 9px;
-    background-color: @base_color;
-    border: 1px solid alpha(@fg_color, 0.11);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.045);
-    transition: border-color 120ms ease, background-color 120ms ease, box-shadow 120ms ease;
+list.clip-list > row.clip-row {
+    background-color: transparent;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    margin: 0;
+    padding: 9px 10px 9px 14px;
+    color: @fg_color;
+    transition: background-color 90ms ease;
 }
 
-list.clip-list > row.clip-card.clip-card-pinned {
-    box-shadow: inset 3px 0 0 @accent_color_500, 0 1px 2px rgba(0, 0, 0, 0.045);
+list.clip-list > row.clip-row:focus-visible:not(:selected) {
+    background-color: alpha(@fg_color, 0.05);
 }
 
-list.clip-list > row.clip-card:hover {
-    border-color: alpha(@accent_color_500, 0.48);
-    background-color: mix(@base_color, @accent_color_500, 0.035);
+list.clip-list > row.clip-row:hover:not(:selected) {
+    background-color: alpha(@fg_color, 0.05);
 }
 
-list.clip-list > row.clip-card:selected {
-    background-color: mix(@base_color, @accent_color_500, 0.08);
-    border-color: @accent_color_500;
-    box-shadow: 0 0 0 1.5px alpha(@accent_color_500, 0.28);
+window.clip-window list.clip-list > row.clip-row:selected {
+    background-color: alpha(@accent_color, 0.16);
     color: @fg_color;
 }
 
-list.clip-list > row.clip-card.clip-card-pinned:selected {
-    box-shadow: inset 3px 0 0 @accent_color_500, 0 0 0 1.5px alpha(@accent_color_500, 0.28);
+window.clip-window.clip-dark list.clip-list > row.clip-row:selected {
+    background-color: alpha(@accent_color, 0.28);
+    color: @fg_color;
+}
+
+.clip-section-header {
+    font-size: 11px;
+    font-weight: 600;
+    color: alpha(@fg_color, 0.56);
+    padding: 8px 14px 4px 14px;
+    margin: 0;
+}
+
+separator.clip-row-sep {
+    min-height: 1px;
+    margin: 0;
+    padding: 0;
+    border: none;
+    border-bottom: none;
+    background-color: alpha(@fg_color, 0.08);
 }
 
 .clip-text-preview {
-    font-size: 12.5px;
-    line-height: 1.4;
+    font-size: 13px;
+    font-weight: 400;
+    line-height: 1.38;
     color: @fg_color;
 }
 
 .clip-meta {
-    font-size: 10.5px;
-    color: alpha(@fg_color, 0.56);
-}
-
-.clip-pin-pill {
-    font-size: 9.5px;
-    font-weight: 600;
-    color: @accent_color_500;
-    background-color: alpha(@accent_color_500, 0.13);
-    border-radius: 4px;
-    padding: 0px 5px;
+    font-size: 11px;
+    color: alpha(@fg_color, 0.58);
 }
 
 .clip-thumb-frame {
-    border-radius: 6px;
-    background-color: alpha(@fg_color, 0.045);
-    border: 1px solid alpha(@fg_color, 0.10);
+    border-radius: 4px;
+    border: 1px solid alpha(@fg_color, 0.12);
+    background-color: alpha(@fg_color, 0.03);
     padding: 0;
 }
 
-button.clip-action-btn {
-    min-width: 24px;
-    min-height: 24px;
+button.flat.image-button.clip-row-btn {
+    min-width: 26px;
+    min-height: 26px;
     padding: 0;
-    border-radius: 6px;
-    background-image: none;
-    background-color: transparent;
-    border: 1px solid transparent;
-    box-shadow: none;
-    color: alpha(@fg_color, 0.52);
+    border-radius: 4px;
+    color: alpha(@fg_color, 0.42);
+    -gtk-icon-size: 16px;
 }
 
-row.clip-card:hover button.clip-action-btn,
-row.clip-card:selected button.clip-action-btn {
-    color: alpha(@fg_color, 0.72);
+row.clip-row:hover button.flat.image-button.clip-row-btn:not(.pinned),
+row.clip-row:selected button.flat.image-button.clip-row-btn:not(.pinned) {
+    color: alpha(@fg_color, 0.68);
 }
 
-button.clip-action-btn:hover {
-    background-color: alpha(@fg_color, 0.09);
+button.flat.image-button.clip-row-btn:hover {
+    background-color: alpha(@fg_color, 0.08);
     color: @fg_color;
 }
 
-button.clip-action-btn.pinned {
-    color: @accent_color_500;
-    background-color: alpha(@accent_color_500, 0.13);
+window.clip-window row.clip-row button.flat.image-button.clip-row-btn.pinned,
+window.clip-window row.clip-row:selected button.flat.image-button.clip-row-btn.pinned,
+window.clip-window row.clip-row:hover button.flat.image-button.clip-row-btn.pinned {
+    color: @BLUEBERRY_500;
 }
 
-button.clip-action-btn.pinned:hover {
-    background-color: alpha(@accent_color_500, 0.22);
-    color: @accent_color_500;
+window.clip-window.clip-dark row.clip-row button.flat.image-button.clip-row-btn.pinned,
+window.clip-window.clip-dark row.clip-row:selected button.flat.image-button.clip-row-btn.pinned,
+window.clip-window.clip-dark row.clip-row:hover button.flat.image-button.clip-row-btn.pinned {
+    color: @BLUEBERRY_300;
 }
 
-button.clip-action-btn.delete-btn:hover {
-    background-color: alpha(@error_color, 0.13);
+window.clip-window row.clip-row button.flat.image-button.clip-row-btn.pinned:hover {
+    background-color: alpha(@accent_color, 0.14);
+}
+
+window.clip-window row.clip-row button.flat.image-button.clip-row-btn.delete-btn:hover {
+    background-color: alpha(@error_color, 0.12);
     color: @error_color;
 }
 
@@ -374,7 +323,7 @@ button.clip-action-btn.delete-btn:hover {
 }
 
 .clip-empty-icon {
-    color: alpha(@fg_color, 0.28);
+    color: alpha(@fg_color, 0.30);
 }
 
 .clip-empty-title {
@@ -384,18 +333,7 @@ button.clip-action-btn.delete-btn:hover {
 }
 
 .clip-empty-subtitle {
-    font-size: 11.5px;
-    color: alpha(@fg_color, 0.48);
-}
-
-.clip-footer {
-    border-top: 1px solid alpha(@fg_color, 0.08);
-    padding: 6px 14px;
-    background-color: alpha(@fg_color, 0.02);
-}
-
-.clip-footer-label {
-    font-size: 10.5px;
+    font-size: 12px;
     color: alpha(@fg_color, 0.52);
 }
 """
@@ -483,10 +421,8 @@ def clear_toggle_close_stamp() -> None:
 
 def detect_prefer_dark() -> bool:
     gtk_theme_env = os.environ.get("GTK_THEME", "")
-    if gtk_theme_env.endswith(":dark"):
-        return True
-    if gtk_theme_env.endswith(":light"):
-        return False
+    if gtk_theme_env:
+        return gtk_theme_env.endswith(":dark")
     try:
         src = Gio.SettingsSchemaSource.get_default()
         if src and src.lookup("io.elementary.settings-daemon.prefers-color-scheme", True):
@@ -549,18 +485,11 @@ def format_bytes(size: int) -> str:
 
 
 def format_preview_text(raw: str) -> str:
-    lines = [line.rstrip() for line in raw.strip().splitlines()]
-    # Collapse consecutive blank lines so 3 preview lines show meaningful content
-    cleaned: list[str] = []
-    for line in lines:
-        if not line.strip() and (not cleaned or not cleaned[-1].strip()):
-            continue
-        cleaned.append(line)
-        if len(cleaned) >= 4:
-            break
-    preview = "\n".join(cleaned)
-    if len(preview) > 260:
-        preview = preview[:260].rstrip() + "…"
+    lines = [line.strip() for line in raw.strip().splitlines()]
+    cleaned = [line for line in lines if line]
+    preview = "\n".join(cleaned[:3])
+    if len(preview) > 220:
+        preview = preview[:220].rstrip() + "…"
     return preview
 
 
@@ -622,7 +551,7 @@ def copy_item_to_clipboard(item: dict[str, Any]) -> bool:
         return False
 
 
-class ClipboardCardRow(Gtk.ListBoxRow):
+class ClipboardRow(Gtk.ListBoxRow):
     def __init__(
         self,
         item: dict[str, Any],
@@ -631,17 +560,15 @@ class ClipboardCardRow(Gtk.ListBoxRow):
     ) -> None:
         super().__init__()
         self.item = item
-        self.add_css_class("clip-card")
-        if item.get("pinned"):
-            self.add_css_class("clip-card-pinned")
+        self.add_css_class("clip-row")
 
         outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         outer.set_hexpand(True)
         self.set_child(outer)
 
-        # Main content column
-        content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         content_box.set_hexpand(True)
+        content_box.set_valign(Gtk.Align.CENTER)
         outer.append(content_box)
 
         item_type = item.get("type", "text")
@@ -664,45 +591,42 @@ class ClipboardCardRow(Gtk.ListBoxRow):
                     pic = Gtk.Picture.new_for_paintable(tex)
                     pic.set_content_fit(Gtk.ContentFit.CONTAIN)
                     pic.set_can_shrink(True)
-                    # Compute compact proportional preview bounds (max 252x110)
-                    max_w, max_h = 252, 110
+                    max_w, max_h = 236, 76
                     if w > 0 and h > 0:
                         scale = min(max_w / w, max_h / h, 1.0)
-                        disp_w = max(48, int(w * scale))
-                        disp_h = max(36, int(h * scale))
+                        disp_w = max(44, int(round(w * scale)))
+                        disp_h = max(28, int(round(h * scale)))
                     else:
-                        disp_w, disp_h = 200, 96
+                        disp_w, disp_h = 180, 72
                     pic.set_size_request(disp_w, disp_h)
                     thumb_frame.append(pic)
                 except Exception:
-                    fallback = Gtk.Label(label="[图片预览不可用]")
+                    fallback = Gtk.Label(label="图片预览不可用")
                     fallback.add_css_class("clip-meta")
+                    fallback.set_margin_top(6)
+                    fallback.set_margin_bottom(6)
+                    fallback.set_margin_start(8)
+                    fallback.set_margin_end(8)
                     thumb_frame.append(fallback)
             else:
-                fallback = Gtk.Label(label="[图片文件已缺失]")
+                fallback = Gtk.Label(label="图片文件已缺失")
                 fallback.add_css_class("clip-meta")
+                fallback.set_margin_top(6)
+                fallback.set_margin_bottom(6)
+                fallback.set_margin_start(8)
+                fallback.set_margin_end(8)
                 thumb_frame.append(fallback)
 
             content_box.append(thumb_frame)
-
-            meta_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
-            img_icon = Gtk.Image.new_from_icon_name("image-x-generic-symbolic")
-            img_icon.set_pixel_size(12)
-            img_icon.add_css_class("clip-meta")
-            meta_box.append(img_icon)
 
             dims = f"PNG {w}×{h}" if (w and h) else "PNG 图片"
             size_part = f" · {format_bytes(size_b)}" if size_b else ""
             meta_lbl = Gtk.Label(label=f"{dims}{size_part} · {ts_str}")
             meta_lbl.add_css_class("clip-meta")
             meta_lbl.set_xalign(0.0)
-            meta_box.append(meta_lbl)
-
-            if item.get("pinned"):
-                pin_pill = Gtk.Label(label="已固定")
-                pin_pill.add_css_class("clip-pin-pill")
-                meta_box.append(pin_pill)
-            content_box.append(meta_box)
+            meta_lbl.set_single_line_mode(True)
+            meta_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            content_box.append(meta_lbl)
         else:
             raw_text = str(item.get("text", ""))
             preview = format_preview_text(raw_text)
@@ -712,31 +636,28 @@ class ClipboardCardRow(Gtk.ListBoxRow):
             lbl.set_yalign(0.0)
             lbl.set_wrap(True)
             lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-            lbl.set_lines(3)
+            lbl.set_lines(2)
             lbl.set_ellipsize(Pango.EllipsizeMode.END)
-            lbl.set_max_width_chars(30)
+            lbl.set_max_width_chars(28)
             content_box.append(lbl)
 
-            meta_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             char_count = len(raw_text.strip())
             meta_lbl = Gtk.Label(label=f"{ts_str} · {char_count} 字")
             meta_lbl.add_css_class("clip-meta")
             meta_lbl.set_xalign(0.0)
-            meta_box.append(meta_lbl)
+            meta_lbl.set_single_line_mode(True)
+            meta_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            content_box.append(meta_lbl)
 
-            if item.get("pinned"):
-                pin_pill = Gtk.Label(label="已固定")
-                pin_pill.add_css_class("clip-pin-pill")
-                meta_box.append(pin_pill)
-            content_box.append(meta_box)
-
-        # Right-side Pin & Delete icon buttons
+        # Right-side native flat symbolic icon buttons
         actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
-        actions.set_valign(Gtk.Align.START)
+        actions.set_valign(Gtk.Align.CENTER)
         outer.append(actions)
 
         pin_btn = Gtk.Button.new_from_icon_name("view-pin-symbolic")
-        pin_btn.add_css_class("clip-action-btn")
+        pin_btn.add_css_class("flat")
+        pin_btn.add_css_class("image-button")
+        pin_btn.add_css_class("clip-row-btn")
         pin_btn.set_focusable(False)
         if item.get("pinned"):
             pin_btn.add_css_class("pinned")
@@ -746,8 +667,10 @@ class ClipboardCardRow(Gtk.ListBoxRow):
         pin_btn.connect("clicked", lambda _b: on_toggle_pin(self.item))
         actions.append(pin_btn)
 
-        del_btn = Gtk.Button.new_from_icon_name("window-close-symbolic")
-        del_btn.add_css_class("clip-action-btn")
+        del_btn = Gtk.Button.new_from_icon_name("edit-delete-symbolic")
+        del_btn.add_css_class("flat")
+        del_btn.add_css_class("image-button")
+        del_btn.add_css_class("clip-row-btn")
         del_btn.add_css_class("delete-btn")
         del_btn.set_focusable(False)
         del_btn.set_tooltip_text("删除此条")
@@ -755,10 +678,11 @@ class ClipboardCardRow(Gtk.ListBoxRow):
         actions.append(del_btn)
 
 
-class ClipboardPopupWindow(Gtk.ApplicationWindow):
+class ClipboardPopupWindow(*_CLIP_WINDOW_BASES):
     def __init__(
         self,
         app: Gtk.Application,
+        prefer_dark: bool = False,
         keep_open: bool = False,
         no_paste: bool = False,
     ) -> None:
@@ -767,6 +691,8 @@ class ClipboardPopupWindow(Gtk.ApplicationWindow):
         self.auto_paste_enabled = can_auto_paste(no_paste=no_paste)
         self.items: list[dict[str, Any]] = []
         self.filtered_items: list[dict[str, Any]] = []
+        self._has_pinned_section = False
+        self._pantheon_shell_attached = False
 
         # Focus-loss auto-dismiss state machine
         self._ever_activated = False
@@ -778,6 +704,8 @@ class ClipboardPopupWindow(Gtk.ApplicationWindow):
         self._closing = False
 
         self.add_css_class("clip-window")
+        if prefer_dark:
+            self.add_css_class("clip-dark")
         self.set_default_size(WINDOW_WIDTH, WINDOW_HEIGHT)
         self.set_size_request(WINDOW_WIDTH, WINDOW_HEIGHT)
         self.set_modal(False)
@@ -788,82 +716,64 @@ class ClipboardPopupWindow(Gtk.ApplicationWindow):
         self._build_body()
         self._setup_keyboard()
         self._setup_focus_dismiss()
+        self.connect_after("map", self._on_map)
         self.reload_items()
+
+    def _on_map(self, _widget: Gtk.Widget) -> None:
+        if self._pantheon_shell_attached or PantheonWayland is None:
+            return
+        if not is_wayland_display(self.get_display()):
+            return
+        try:
+            self.connect_to_shell()
+            self.set_keep_above()
+            self.make_centered()
+            self._pantheon_shell_attached = True
+        except Exception:
+            pass
 
     def _build_header(self) -> None:
         header = Gtk.HeaderBar()
+        header.add_css_class("flat")
+        header.add_css_class("default-decoration")
         header.add_css_class("clip-header")
         header.set_show_title_buttons(False)
 
-        title_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
-        title_box.set_valign(Gtk.Align.CENTER)
+        bar_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        bar_box.set_hexpand(True)
+        bar_box.set_valign(Gtk.Align.CENTER)
 
-        icon = Gtk.Image.new_from_icon_name("edit-paste-symbolic")
-        icon.set_pixel_size(15)
-        icon.add_css_class("clip-title-icon")
-        title_box.append(icon)
+        self.search_entry = Gtk.SearchEntry()
+        self.search_entry.set_placeholder_text("搜索剪贴板…")
+        self.search_entry.set_hexpand(True)
+        self.search_entry.connect("search-changed", lambda _e: self._render_list())
+        bar_box.append(self.search_entry)
 
-        title_lbl = Gtk.Label(label="剪贴板")
-        title_lbl.add_css_class("clip-title-label")
-        title_box.append(title_lbl)
-
-        self.count_badge = Gtk.Label(label="0")
-        self.count_badge.add_css_class("clip-count-badge")
-        title_box.append(self.count_badge)
-
-        header.pack_start(title_box)
-
-        # Keep title widget minimal so center remains draggable
-        empty_title = Gtk.Box()
-        header.set_title_widget(empty_title)
-
-        close_btn = Gtk.Button.new_from_icon_name("window-close-symbolic")
-        close_btn.add_css_class("clip-close-btn")
-        close_btn.set_valign(Gtk.Align.CENTER)
-        close_btn.set_tooltip_text("关闭 (Esc)")
-        close_btn.set_focusable(False)
-        close_btn.connect("clicked", lambda _b: self.close_popup())
-        header.pack_end(close_btn)
-
-        self.clear_btn = Gtk.Button(label="清空未固定")
+        self.clear_btn = Gtk.Button.new_from_icon_name("edit-clear-all-symbolic")
+        self.clear_btn.add_css_class("flat")
+        self.clear_btn.add_css_class("image-button")
         self.clear_btn.add_css_class("clip-clear-btn")
         self.clear_btn.set_valign(Gtk.Align.CENTER)
-        self.clear_btn.set_tooltip_text("清除所有未固定的剪贴板记录")
+        self.clear_btn.set_tooltip_text("清空未固定项")
         self.clear_btn.set_focusable(False)
         self.clear_btn.connect("clicked", self._on_clear_unpinned)
-        header.pack_end(self.clear_btn)
+        bar_box.append(self.clear_btn)
 
+        header.set_title_widget(bar_box)
         self.set_titlebar(header)
 
     def _build_body(self) -> None:
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.set_child(root)
 
-        # Search + Pinned filter row
-        search_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        search_bar.add_css_class("clip-search-bar")
-        root.append(search_bar)
+        # Native elementary menu_separator below headerbar
+        sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+        root.append(sep)
 
-        self.search_entry = Gtk.SearchEntry()
-        self.search_entry.add_css_class("clip-search")
-        self.search_entry.set_placeholder_text("搜索剪贴板历史…")
-        self.search_entry.set_hexpand(True)
-        self.search_entry.connect("search-changed", lambda _e: self._render_list())
-        search_bar.append(self.search_entry)
-
-        self.pin_filter_btn = Gtk.ToggleButton()
-        self.pin_filter_btn.set_icon_name("view-pin-symbolic")
-        self.pin_filter_btn.add_css_class("clip-pin-filter")
-        self.pin_filter_btn.set_tooltip_text("仅显示已固定")
-        self.pin_filter_btn.set_focusable(False)
-        self.pin_filter_btn.connect("toggled", lambda _b: self._render_list())
-        search_bar.append(self.pin_filter_btn)
-
-        # Stack: list vs empty state
         self.stack = Gtk.Stack()
         self.stack.set_vexpand(True)
         self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
-        self.stack.set_transition_duration(100)
+        self.stack.set_transition_duration(90)
         root.append(self.stack)
 
         self.scrolled = Gtk.ScrolledWindow()
@@ -876,17 +786,18 @@ class ClipboardPopupWindow(Gtk.ApplicationWindow):
         self.listbox.add_css_class("clip-list")
         self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
         self.listbox.set_activate_on_single_click(True)
+        self.listbox.set_header_func(self._update_row_header)
         self.listbox.connect("row-activated", self._on_row_activated)
         self.scrolled.set_child(self.listbox)
         self.stack.add_named(self.scrolled, "list")
 
-        empty_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        empty_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         empty_box.add_css_class("clip-empty-box")
         empty_box.set_valign(Gtk.Align.CENTER)
         empty_box.set_halign(Gtk.Align.CENTER)
 
         empty_icon = Gtk.Image.new_from_icon_name("edit-paste-symbolic")
-        empty_icon.set_pixel_size(36)
+        empty_icon.set_pixel_size(32)
         empty_icon.add_css_class("clip-empty-icon")
         empty_box.append(empty_icon)
 
@@ -901,16 +812,46 @@ class ClipboardPopupWindow(Gtk.ApplicationWindow):
         empty_box.append(self.empty_subtitle)
         self.stack.add_named(empty_box, "empty")
 
-        # Subtle keyboard hint footer
-        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-        footer.add_css_class("clip-footer")
-        action_hint = "Enter 粘贴" if self.auto_paste_enabled else "Enter 复制"
-        footer_lbl = Gtk.Label(label=f"↑↓ 选择  ·  {action_hint}  ·  Esc 关闭")
-        footer_lbl.add_css_class("clip-footer-label")
-        footer_lbl.set_hexpand(True)
-        footer_lbl.set_halign(Gtk.Align.CENTER)
-        footer.append(footer_lbl)
-        root.append(footer)
+    def _make_section_header(self, title: str, with_top_sep: bool = False) -> Gtk.Widget:
+        lbl = Gtk.Label(label=title)
+        lbl.add_css_class("h4")
+        lbl.add_css_class("clip-section-header")
+        lbl.set_xalign(0.0)
+        if not with_top_sep:
+            return lbl
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        top_sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+        top_sep.add_css_class("clip-row-sep")
+        box.append(top_sep)
+        box.append(lbl)
+        return box
+
+    def _update_row_header(
+        self,
+        row: Gtk.ListBoxRow,
+        before: Gtk.ListBoxRow | None,
+    ) -> None:
+        if not isinstance(row, ClipboardRow):
+            row.set_header(None)
+            return
+
+        is_pinned = bool(row.item.get("pinned"))
+        prev_pinned = bool(before.item.get("pinned")) if isinstance(before, ClipboardRow) else None
+
+        if self._has_pinned_section:
+            if before is None and is_pinned:
+                row.set_header(self._make_section_header("已固定", with_top_sep=False))
+                return
+            if not is_pinned and prev_pinned:
+                row.set_header(self._make_section_header("最近", with_top_sep=True))
+                return
+
+        if before is not None:
+            sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+            sep.add_css_class("clip-row-sep")
+            row.set_header(sep)
+        else:
+            row.set_header(None)
 
     def _setup_keyboard(self) -> None:
         key_ctrl = Gtk.EventControllerKey()
@@ -1020,7 +961,7 @@ class ClipboardPopupWindow(Gtk.ApplicationWindow):
 
         if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
             row = self.listbox.get_selected_row()
-            if isinstance(row, ClipboardCardRow):
+            if isinstance(row, ClipboardRow):
                 self._select_and_copy(row.item)
             return True
 
@@ -1030,9 +971,11 @@ class ClipboardPopupWindow(Gtk.ApplicationWindow):
             self.search_entry.grab_focus()
             return True
 
-        if keyval == Gdk.KEY_Delete and not self.search_entry.has_focus():
+        if keyval == Gdk.KEY_Delete and (
+            not self.search_entry.has_focus() or not self.search_entry.get_text()
+        ):
             row = self.listbox.get_selected_row()
-            if isinstance(row, ClipboardCardRow):
+            if isinstance(row, ClipboardRow):
                 self._on_delete_item(row.item)
                 return True
 
@@ -1072,11 +1015,11 @@ class ClipboardPopupWindow(Gtk.ApplicationWindow):
         bottom = top + rect.size.height
         page_top = vadj.get_value()
         page_bottom = page_top + vadj.get_page_size()
-        if top < page_top + 6:
-            vadj.set_value(max(0.0, top - 8))
-        elif bottom > page_bottom - 6:
+        if top < page_top + 4:
+            vadj.set_value(max(0.0, top - 4))
+        elif bottom > page_bottom - 4:
             vadj.set_value(
-                min(vadj.get_upper() - vadj.get_page_size(), bottom - vadj.get_page_size() + 8)
+                min(vadj.get_upper() - vadj.get_page_size(), bottom - vadj.get_page_size() + 4)
             )
 
     def reload_items(self) -> None:
@@ -1085,12 +1028,10 @@ class ClipboardPopupWindow(Gtk.ApplicationWindow):
 
     def _render_list(self, preserve_index: int | None = None) -> None:
         query = self.search_entry.get_text().strip().lower()
-        only_pinned = self.pin_filter_btn.get_active()
 
-        filtered: list[dict[str, Any]] = []
+        pinned: list[dict[str, Any]] = []
+        recent: list[dict[str, Any]] = []
         for it in self.items:
-            if only_pinned and not it.get("pinned"):
-                continue
             if query:
                 if it.get("type") == "image":
                     meta = f"image png 图片 截图 {it.get('width', '')}x{it.get('height', '')}".lower()
@@ -1099,12 +1040,15 @@ class ClipboardPopupWindow(Gtk.ApplicationWindow):
                 else:
                     if query not in str(it.get("text", "")).lower():
                         continue
-            filtered.append(it)
+            if it.get("pinned"):
+                pinned.append(it)
+            else:
+                recent.append(it)
 
-        self.filtered_items = filtered
+        ordered = pinned + recent
+        self.filtered_items = ordered
+        self._has_pinned_section = bool(pinned)
 
-        # Update header counters & Clear button state
-        self.count_badge.set_label(str(len(self.items)))
         has_unpinned = any(not it.get("pinned") for it in self.items)
         self.clear_btn.set_sensitive(has_unpinned)
 
@@ -1115,36 +1059,34 @@ class ClipboardPopupWindow(Gtk.ApplicationWindow):
                 break
             self.listbox.remove(child)
 
-        if not filtered:
+        if not ordered:
             if not self.items:
                 self.empty_title.set_label("剪贴板为空")
                 self.empty_subtitle.set_label("复制文本或截图后将自动出现在这里")
-            elif only_pinned and not query:
-                self.empty_title.set_label("暂无已固定记录")
-                self.empty_subtitle.set_label("点击任意卡片右上角的图钉即可固定保留")
             else:
                 self.empty_title.set_label("没有匹配的记录")
-                self.empty_subtitle.set_label("尝试更换搜索关键词或关闭筛选条件")
+                self.empty_subtitle.set_label("尝试更换搜索关键词")
             self.stack.set_visible_child_name("empty")
             return
 
-        for item in filtered:
-            row = ClipboardCardRow(
+        for item in ordered:
+            row = ClipboardRow(
                 item=item,
                 on_toggle_pin=self._on_toggle_pin,
                 on_delete=self._on_delete_item,
             )
             self.listbox.append(row)
 
+        self.listbox.invalidate_headers()
         self.stack.set_visible_child_name("list")
 
-        sel_idx = 0 if preserve_index is None else max(0, min(preserve_index, len(filtered) - 1))
+        sel_idx = 0 if preserve_index is None else max(0, min(preserve_index, len(ordered) - 1))
         first_row = self.listbox.get_row_at_index(sel_idx)
         if first_row is not None:
             self.listbox.select_row(first_row)
 
     def _on_row_activated(self, _lb: Gtk.ListBox, row: Gtk.ListBoxRow) -> None:
-        if isinstance(row, ClipboardCardRow):
+        if isinstance(row, ClipboardRow):
             self._select_and_copy(row.item)
 
     def _select_and_copy(self, item: dict[str, Any]) -> None:
@@ -1210,6 +1152,7 @@ class PantheonClipApp(Gtk.Application):
         self.no_paste = no_paste
         self.win: ClipboardPopupWindow | None = None
         self._css_loaded = False
+        self._prefer_dark = False
         self._opened_at: float = 0.0
         self._toggle_closing: bool = False
 
@@ -1218,18 +1161,18 @@ class PantheonClipApp(Gtk.Application):
             return
         self._css_loaded = True
 
+        self._prefer_dark = detect_prefer_dark()
         settings = Gtk.Settings.get_default()
         if settings is not None:
-            prefer_dark = detect_prefer_dark()
             if settings.find_property("gtk-interface-color-scheme") is not None:
                 scheme = (
                     Gtk.InterfaceColorScheme.DARK
-                    if prefer_dark
+                    if self._prefer_dark
                     else Gtk.InterfaceColorScheme.LIGHT
                 )
                 settings.set_property("gtk-interface-color-scheme", scheme)
             else:
-                settings.set_property("gtk-application-prefer-dark-theme", prefer_dark)
+                settings.set_property("gtk-application-prefer-dark-theme", self._prefer_dark)
 
         display = Gdk.Display.get_default()
         if display is not None:
@@ -1276,6 +1219,7 @@ class PantheonClipApp(Gtk.Application):
         self._opened_at = time.monotonic()
         self.win = ClipboardPopupWindow(
             self,
+            prefer_dark=self._prefer_dark,
             keep_open=self.keep_open,
             no_paste=self.no_paste,
         )
