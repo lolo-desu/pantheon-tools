@@ -721,6 +721,9 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         self.mon_geom = mon_geom
         self._ever_entered = False
         self._presented = False
+        self._use_maximize_first = is_primary and is_wayland_display(Gdk.Display.get_default())
+        self._pending_fullscreen = self._use_maximize_first
+        self._fullscreen_promoted = False
 
         self.set_decorated(False)
         self.set_default_size(mon_geom.width, mon_geom.height)
@@ -790,7 +793,28 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         key.connect("key-pressed", self._on_key_pressed)
         self.add_controller(key)
 
-        self.fullscreen_on_monitor(monitor)
+        if self._use_maximize_first:
+            # Start maximized on primary Wayland monitor so wingpanel-interface keeps
+            # Wingpanel solid (.maximized) while Frame 0 initializes, then promote to
+            # fullscreen once mapped & focused (so Gala hides Wingpanel synchronously in 0ms
+            # before Wingpanel can ever flash .translucent).
+            self.maximize()
+        else:
+            self.fullscreen_on_monitor(monitor)
+
+    def _promote_to_fullscreen(self) -> bool:
+        if self.snip_app._quitting:
+            return False
+        self.fullscreen_on_monitor(self.monitor)
+
+        def fallback_clear_pending() -> bool:
+            if self._pending_fullscreen:
+                self._pending_fullscreen = False
+                self.drawing_area.queue_draw()
+            return False
+
+        GLib.timeout_add(120, fallback_clear_pending)
+        return False
 
     def _build_toolbar(self) -> Gtk.Box:
         wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -1620,6 +1644,22 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
     def _on_draw(self, _area: Gtk.DrawingArea, cr: cairo.Context, w: int, h: int) -> None:
         if w <= 0 or h <= 0:
             return
+        if self._pending_fullscreen:
+            if self._fullscreen_promoted and h >= self.mon_h - 2:
+                self._pending_fullscreen = False
+            else:
+                # Align 1:1 with workarea beneath Wingpanel (zero scrim, zero distortion)
+                # until fullscreen configure completes (~1 frame later).
+                cr.save()
+                cr.translate(0.0, float(h) - float(self.mon_h))
+                cr.scale(float(self.mon_w) / self.img_w, float(self.mon_h) / self.img_h)
+                cr.set_source_surface(self.mon_surf, 0, 0)
+                cr.paint()
+                cr.restore()
+                if not self._fullscreen_promoted:
+                    self._fullscreen_promoted = True
+                    GLib.idle_add(self._promote_to_fullscreen)
+                return
         # 1. Draw frozen desktop image
         cr.save()
         cr.scale(w / self.img_w, h / self.img_h)
