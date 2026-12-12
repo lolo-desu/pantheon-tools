@@ -35,30 +35,88 @@ _PIN_WINDOW_BASES = (
 )
 
 
-CSS = b"""
-window.pin-window {
+def detect_dark_mode(theme_override: str | None = None) -> bool:
+    if theme_override == "dark":
+        return True
+    if theme_override == "light":
+        return False
+
+    gtk_theme = os.environ.get("GTK_THEME", "").strip()
+    if gtk_theme:
+        return ":dark" in gtk_theme.lower()
+
+    src = Gio.SettingsSchemaSource.get_default()
+    if src is not None:
+        if src.lookup("io.elementary.settings-daemon.prefers-color-scheme", True) is not None:
+            try:
+                scheme = Gio.Settings.new(
+                    "io.elementary.settings-daemon.prefers-color-scheme"
+                ).get_string("color-scheme")
+                if scheme == "prefer-dark":
+                    return True
+                if scheme == "prefer-light":
+                    return False
+            except Exception:
+                pass
+        if src.lookup("org.gnome.desktop.interface", True) is not None:
+            try:
+                scheme = Gio.Settings.new("org.gnome.desktop.interface").get_string("color-scheme")
+                if scheme == "prefer-dark":
+                    return True
+                if scheme in ("default", "prefer-light"):
+                    return False
+            except Exception:
+                pass
+    return False
+
+
+def build_pin_css(dark: bool) -> bytes:
+    if dark:
+        surface = "#333333"
+        border = "rgba(0, 0, 0, 0.75)"
+        bevel = "inset 0 1px 0 0 rgba(255, 255, 255, 0.12)"
+        shadow = "0 4px 10px rgba(0, 0, 0, 0.45)"
+        fg = "#fafafa"
+    else:
+        surface = "#fafafa"
+        border = "rgba(0, 0, 0, 0.22)"
+        bevel = "inset 0 1px 0 0 rgba(255, 255, 255, 0.85)"
+        shadow = "0 3px 8px rgba(0, 0, 0, 0.18)"
+        fg = "#333333"
+
+    css = f"""
+window.pin-window {{
     background-color: transparent;
-    border-radius: 6px;
-}
-.pin-frame {
-    border: 1.5px solid rgba(255, 255, 255, 0.25);
-    border-radius: 6px;
-    background-color: #14161a;
+    border-radius: 8px;
+    font-family: "IBM Plex Sans", sans-serif;
+}}
+.pin-frame {{
+    border: 1px solid {border};
+    border-radius: 8px;
+    background-color: {surface};
+    box-shadow: {bevel}, {shadow};
     transition: border-color 120ms ease;
-}
-.pin-frame:hover {
-    border-color: rgba(0, 168, 255, 0.85);
-}
-.pin-hud {
-    background-color: rgba(20, 22, 26, 0.84);
-    color: #f4f6fa;
-    border-radius: 999px;
+}}
+.pin-frame:hover {{
+    border-color: #3689e6;
+}}
+.pin-hud {{
+    background-color: {surface};
+    color: {fg};
+    border-radius: 6px;
     padding: 3px 10px;
+    font-family: "IBM Plex Sans", sans-serif;
     font-size: 11px;
     font-weight: 600;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-}
+    border: 1px solid {border};
+    box-shadow: {bevel}, {shadow};
+}}
+.pin-menu-btn {{
+    padding: 5px 10px;
+    border-radius: 5px;
+}}
 """
+    return css.encode("utf-8")
 
 
 def notify(title: str, body: str) -> None:
@@ -233,14 +291,22 @@ class PinWindow(*_PIN_WINDOW_BASES):
         box.set_margin_start(4)
         box.set_margin_end(4)
 
-        for label, cb in [
-            ("复制图片 (Ctrl+C)", self._action_copy),
-            ("保存图片 (Ctrl+S)", self._action_save),
-            ("重置缩放 (100%)", self._action_reset_zoom),
-            ("关闭贴图 (Esc)", lambda: self.close()),
+        for icon_name, label, cb in [
+            ("edit-copy-symbolic", "复制图片 (Ctrl+C)", self._action_copy),
+            ("document-save-symbolic", "保存图片 (Ctrl+S)", self._action_save),
+            ("zoom-original-symbolic", "重置缩放 (100%)", self._action_reset_zoom),
+            ("window-close-symbolic", "关闭贴图 (Esc)", lambda: self.close()),
         ]:
-            btn = Gtk.Button(label=label)
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            img = Gtk.Image.new_from_icon_name(icon_name)
+            img.set_pixel_size(14)
+            lbl = Gtk.Label(label=label, xalign=0.0)
+            row.append(img)
+            row.append(lbl)
+            btn = Gtk.Button()
+            btn.set_child(row)
             btn.add_css_class("flat")
+            btn.add_css_class("pin-menu-btn")
             btn.connect("clicked", lambda _b, fn=cb, p=pop: (p.popdown(), fn()))
             box.append(btn)
 
@@ -334,8 +400,15 @@ def main() -> int:
     )
 
     def on_activate(_app: Gtk.Application) -> None:
+        dark = detect_dark_mode()
+        gtk_settings = Gtk.Settings.get_default()
+        if gtk_settings is not None:
+            try:
+                gtk_settings.set_property("gtk-application-prefer-dark-theme", dark)
+            except Exception:
+                pass
         provider = Gtk.CssProvider()
-        provider.load_from_data(CSS)
+        provider.load_from_data(build_pin_css(dark))
         display = Gdk.Display.get_default()
         if display is not None:
             Gtk.StyleContext.add_provider_for_display(

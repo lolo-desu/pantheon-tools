@@ -19,7 +19,9 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
-from gi.repository import Gdk, Gio, GLib, GObject, Gtk
+gi.require_version("Pango", "1.0")
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango, PangoCairo
 from PIL import Image
 
 try:
@@ -92,119 +94,349 @@ class GalaAnimationGuard:
         return False
 
 
-SNIP_CSS = b"""
-window.snip-window {
+def detect_dark_mode(theme_override: str | None = None) -> bool:
+    if theme_override == "dark":
+        return True
+    if theme_override == "light":
+        return False
+
+    gtk_theme = os.environ.get("GTK_THEME", "").strip()
+    if gtk_theme:
+        return ":dark" in gtk_theme.lower()
+
+    src = Gio.SettingsSchemaSource.get_default()
+    if src is not None:
+        if src.lookup("io.elementary.settings-daemon.prefers-color-scheme", True) is not None:
+            try:
+                scheme = Gio.Settings.new(
+                    "io.elementary.settings-daemon.prefers-color-scheme"
+                ).get_string("color-scheme")
+                if scheme == "prefer-dark":
+                    return True
+                if scheme == "prefer-light":
+                    return False
+            except Exception:
+                pass
+        if src.lookup("org.gnome.desktop.interface", True) is not None:
+            try:
+                scheme = Gio.Settings.new("org.gnome.desktop.interface").get_string("color-scheme")
+                if scheme == "prefer-dark":
+                    return True
+                if scheme in ("default", "prefer-light"):
+                    return False
+            except Exception:
+                pass
+
+    settings = Gtk.Settings.get_default()
+    if settings is not None:
+        try:
+            return bool(settings.get_property("gtk-application-prefer-dark-theme"))
+        except Exception:
+            pass
+    return False
+
+
+# Official elementary OS 8 Blueberry palette (Granite 7 / stylesheet tokens)
+BLUEBERRY_300 = (0.392, 0.729, 1.000)  # #64baff
+BLUEBERRY_500 = (0.212, 0.537, 0.902)  # #3689e6
+BLUEBERRY_700 = (0.051, 0.322, 0.749)  # #0d52bf
+
+PALETTE = [
+    ("#ed5353", (0.929, 0.325, 0.325)),  # Strawberry 300
+    ("#f37329", (0.953, 0.451, 0.161)),  # Orange 500
+    ("#f9c440", (0.976, 0.769, 0.251)),  # Banana 500
+    ("#68b723", (0.408, 0.718, 0.137)),  # Lime 500
+    ("#3689e6", (0.212, 0.537, 0.902)),  # Blueberry 500
+    ("#1a1a1a", (0.102, 0.102, 0.102)),  # Black 700
+]
+
+STROKE_SIZES = [2.2, 4.0, 6.8]
+
+
+def build_snip_css(dark: bool) -> bytes:
+    if dark:
+        surface = "#333333"
+        border = "rgba(0, 0, 0, 0.75)"
+        bevel = (
+            "inset 0 1px 0 0 rgba(255, 255, 255, 0.12), "
+            "inset 0 -1px 0 0 rgba(255, 255, 255, 0.04), "
+            "inset 1px 0 0 0 rgba(255, 255, 255, 0.04), "
+            "inset -1px 0 0 0 rgba(255, 255, 255, 0.04)"
+        )
+        shadow = "0 4px 10px rgba(0, 0, 0, 0.48), 0 1px 3px rgba(0, 0, 0, 0.32)"
+        fg = "#fafafa"
+        fg_muted = "#abacae"
+        hover_bg = "rgba(255, 255, 255, 0.09)"
+        active_bg = "rgba(54, 137, 230, 0.28)"
+        active_fg = "#64baff"
+        active_ring = "rgba(100, 186, 255, 0.45)"
+        sep_col = "rgba(0, 0, 0, 0.45)"
+        sep_hi = "rgba(255, 255, 255, 0.08)"
+        cancel_fg = "#ff8c82"
+        cancel_hover = "rgba(237, 83, 83, 0.20)"
+        confirm_border = "rgba(0, 0, 0, 0.55)"
+        swatch_border = "rgba(255, 255, 255, 0.22)"
+        swatch_sel_inner = "#333333"
+        entry_bg = "#2b2b2b"
+        entry_fg = "#fafafa"
+    else:
+        surface = "#fafafa"
+        border = "rgba(0, 0, 0, 0.20)"
+        bevel = (
+            "inset 0 1px 0 0 rgba(255, 255, 255, 0.85), "
+            "inset 0 -1px 0 0 rgba(255, 255, 255, 0.25), "
+            "inset 1px 0 0 0 rgba(255, 255, 255, 0.25), "
+            "inset -1px 0 0 0 rgba(255, 255, 255, 0.25)"
+        )
+        shadow = "0 3px 8px rgba(0, 0, 0, 0.18), 0 1px 3px rgba(0, 0, 0, 0.12)"
+        fg = "#333333"
+        fg_muted = "#666666"
+        hover_bg = "rgba(0, 0, 0, 0.06)"
+        active_bg = "rgba(54, 137, 230, 0.20)"
+        active_fg = "#0d52bf"
+        active_ring = "rgba(54, 137, 230, 0.40)"
+        sep_col = "rgba(0, 0, 0, 0.14)"
+        sep_hi = "rgba(255, 255, 255, 0.75)"
+        cancel_fg = "#c6262e"
+        cancel_hover = "rgba(237, 83, 83, 0.14)"
+        confirm_border = "#0d52bf"
+        swatch_border = "rgba(0, 0, 0, 0.22)"
+        swatch_sel_inner = "#fafafa"
+        entry_bg = "#ffffff"
+        entry_fg = "#333333"
+
+    css = f"""
+window.snip-window {{
     background-color: #000000;
     border-radius: 0;
     box-shadow: none;
-}
-.snip-toolbar {
-    background-color: rgba(24, 26, 32, 0.94);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    border-radius: 9px;
-    padding: 4px 6px;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.48);
-}
-.snip-tool-btn {
-    min-width: 28px;
-    min-height: 28px;
-    padding: 2px 7px;
+    font-family: "IBM Plex Sans", sans-serif;
+}}
+.snip-popover {{
+    background-color: {surface};
+    background-clip: padding-box;
+    border: 1px solid {border};
+    border-radius: 8px;
+    padding: 4px 5px;
+    box-shadow: {bevel}, {shadow};
+    color: {fg};
+}}
+.snip-subbar {{
+    background-color: {surface};
+    background-clip: padding-box;
+    border: 1px solid {border};
+    border-radius: 8px;
+    padding: 4px 7px;
+    box-shadow: {bevel}, {shadow};
+    color: {fg};
+}}
+.snip-tool-btn {{
+    min-width: 30px;
+    min-height: 30px;
+    padding: 0 5px;
     border-radius: 6px;
     border: none;
     background: transparent;
     background-image: none;
-    color: #e6ebf5;
-    font-size: 13px;
-    font-weight: 600;
+    color: {fg};
     box-shadow: none;
-}
-.snip-tool-btn:hover {
-    background-color: rgba(255, 255, 255, 0.13);
-}
-.snip-tool-btn.active {
-    background-color: rgba(0, 168, 255, 0.28);
-    color: #5cc8ff;
-    box-shadow: inset 0 0 0 1px rgba(0, 168, 255, 0.65);
-}
-.snip-btn-confirm {
-    min-width: 34px;
-    min-height: 28px;
-    padding: 2px 11px;
+    transition: background-color 100ms ease, color 100ms ease;
+}}
+.snip-tool-btn:hover {{
+    background-color: {hover_bg};
+}}
+.snip-tool-btn:disabled {{
+    color: {fg_muted};
+    opacity: 0.45;
+}}
+.snip-tool-btn.active {{
+    background-color: {active_bg};
+    color: {active_fg};
+    box-shadow: inset 0 0 0 1px {active_ring};
+}}
+.snip-stroke-btn {{
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0;
+    border-radius: 5px;
+    border: none;
+    background: transparent;
+    background-image: none;
+    color: {fg};
+    box-shadow: none;
+}}
+.snip-stroke-btn:hover {{
+    background-color: {hover_bg};
+}}
+.snip-stroke-btn.active {{
+    background-color: {active_bg};
+    color: {active_fg};
+    box-shadow: inset 0 0 0 1px {active_ring};
+}}
+.snip-btn-cancel {{
+    min-width: 30px;
+    min-height: 30px;
+    padding: 0 5px;
     border-radius: 6px;
     border: none;
-    background: #00a8ff;
+    background: transparent;
     background-image: none;
+    color: {fg};
+    box-shadow: none;
+    transition: background-color 100ms ease, color 100ms ease;
+}}
+.snip-btn-cancel:hover {{
+    background-color: {cancel_hover};
+    color: {cancel_fg};
+}}
+.snip-btn-confirm {{
+    min-height: 30px;
+    padding: 0 11px;
+    border-radius: 6px;
+    border: 1px solid {confirm_border};
+    background-image: linear-gradient(to bottom, #64baff, #3689e6);
+    background-color: #3689e6;
     color: #ffffff;
-    font-size: 13px;
-    font-weight: 700;
-    box-shadow: none;
-}
-.snip-btn-confirm:hover {
-    background-color: #1db5ff;
-}
-.snip-btn-cancel {
-    min-width: 28px;
-    min-height: 28px;
-    padding: 2px 8px;
-    border-radius: 6px;
-    border: none;
-    background: transparent;
-    background-image: none;
-    color: #ff6b6b;
-    font-size: 13px;
-    font-weight: 700;
-    box-shadow: none;
-}
-.snip-btn-cancel:hover {
-    background-color: rgba(255, 82, 82, 0.18);
-}
-.snip-sep {
-    background-color: rgba(255, 255, 255, 0.14);
+    font-size: 12px;
+    font-weight: 600;
+    text-shadow: 0 1px 1px rgba(0, 46, 153, 0.35);
+    box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.38),
+                inset 0 -1px 0 0 rgba(0, 0, 0, 0.08),
+                0 1px 2px rgba(13, 82, 191, 0.25);
+}}
+.snip-btn-confirm:hover {{
+    background-image: linear-gradient(to bottom, #76c3ff, #4294ee);
+}}
+.snip-btn-confirm:active {{
+    background-image: linear-gradient(to bottom, #3689e6, #2878d4);
+    box-shadow: inset 0 1px 2px rgba(0, 46, 153, 0.30);
+}}
+.snip-sep {{
+    background-color: {sep_col};
+    box-shadow: 1px 0 0 0 {sep_hi};
     min-width: 1px;
-    margin: 5px 4px;
-}
-.snip-swatch {
-    min-width: 16px;
-    min-height: 16px;
+    min-height: 18px;
+    margin: 5px 5px;
+}}
+.snip-swatch {{
+    min-width: 18px;
+    min-height: 18px;
     padding: 0;
     border-radius: 999px;
-    border: 1.5px solid rgba(255, 255, 255, 0.35);
+    border: 1px solid {swatch_border};
     background-image: none;
-    box-shadow: none;
+    box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.28);
     margin: 0 2px;
-}
-.snip-swatch.selected {
-    border: 2px solid #ffffff;
-    box-shadow: 0 0 0 1.5px #00a8ff;
-}
-.snip-swatch-0 { background-color: #ff3b30; }
-.snip-swatch-1 { background-color: #ff9500; }
-.snip-swatch-2 { background-color: #ffcc00; }
-.snip-swatch-3 { background-color: #34c759; }
-.snip-swatch-4 { background-color: #00a8ff; }
-.snip-swatch-5 { background-color: #ffffff; }
-.snip-text-entry {
-    background-color: rgba(20, 22, 28, 0.88);
-    color: #ffffff;
-    border: 1.5px solid #00a8ff;
+}}
+.snip-swatch.selected {{
+    border: 2px solid {swatch_sel_inner};
+    box-shadow: 0 0 0 2px #3689e6;
+}}
+.snip-swatch-0 {{ background-color: #ed5353; }}
+.snip-swatch-1 {{ background-color: #f37329; }}
+.snip-swatch-2 {{ background-color: #f9c440; }}
+.snip-swatch-3 {{ background-color: #68b723; }}
+.snip-swatch-4 {{ background-color: #3689e6; }}
+.snip-swatch-5 {{ background-color: #1a1a1a; }}
+.snip-text-entry {{
+    background-color: {entry_bg};
+    color: {entry_fg};
+    border: 1.5px solid #3689e6;
     border-radius: 6px;
-    padding: 3px 8px;
-    font-size: 15px;
+    padding: 4px 8px;
+    font-family: "IBM Plex Sans", sans-serif;
+    font-size: 14px;
     font-weight: 600;
-    min-width: 140px;
-}
+    min-width: 150px;
+    box-shadow: 0 0 0 2px rgba(54, 137, 230, 0.25), {shadow};
+}}
 """
+    return css.encode("utf-8")
 
-PALETTE = [
-    ("#ff3b30", (1.0, 0.231, 0.188)),
-    ("#ff9500", (1.0, 0.584, 0.0)),
-    ("#ffcc00", (1.0, 0.8, 0.0)),
-    ("#34c759", (0.204, 0.78, 0.349)),
-    ("#00a8ff", (0.0, 0.659, 1.0)),
-    ("#ffffff", (1.0, 1.0, 1.0)),
-]
 
-STROKE_SIZES = [2.5, 4.5, 7.5]
+def draw_rounded_rect(cr: cairo.Context, x: float, y: float, w: float, h: float, r: float) -> None:
+    r = max(0.0, min(r, w * 0.5, h * 0.5))
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+    cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+    cr.close_path()
+
+
+def make_pango_layout(cr: cairo.Context, text: str, font_desc: str) -> tuple[Pango.Layout, float, float]:
+    layout = PangoCairo.create_layout(cr)
+    desc = Pango.FontDescription.from_string(font_desc)
+    layout.set_font_description(desc)
+    layout.set_text(text, -1)
+    pw, ph = layout.get_pixel_size()
+    return layout, float(pw), float(ph)
+
+
+def make_symbolic_tool_icon(kind: str) -> Gtk.DrawingArea:
+    """Draw crisp 16x16 symbolic icons matching elementary's 1.5px stroke weight."""
+    area = Gtk.DrawingArea()
+    area.set_content_width(16)
+    area.set_content_height(16)
+    area.set_halign(Gtk.Align.CENTER)
+    area.set_valign(Gtk.Align.CENTER)
+
+    def on_draw(widget: Gtk.DrawingArea, cr: cairo.Context, w: int, h: int) -> None:
+        rgba = widget.get_color()
+        cr.set_source_rgba(rgba.red, rgba.green, rgba.blue, rgba.alpha)
+        cr.set_line_width(1.5)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        if kind == "rect":
+            draw_rounded_rect(cr, 2.25, 3.25, 11.5, 9.5, 1.8)
+            cr.stroke()
+        elif kind == "ellipse":
+            cr.save()
+            cr.translate(8.0, 8.0)
+            cr.scale(5.75, 4.75)
+            cr.arc(0.0, 0.0, 1.0, 0.0, math.tau)
+            cr.restore()
+            cr.stroke()
+        elif kind == "arrow":
+            cr.move_to(3.0, 13.0)
+            cr.line_to(12.6, 3.4)
+            cr.stroke()
+            cr.move_to(7.2, 3.25)
+            cr.line_to(12.75, 3.25)
+            cr.line_to(12.75, 8.8)
+            cr.stroke()
+        elif kind == "brush":
+            cr.move_to(2.5, 12.2)
+            cr.curve_to(4.6, 4.2, 7.6, 12.2, 10.2, 5.2)
+            cr.curve_to(11.3, 2.8, 12.8, 4.0, 13.5, 5.4)
+            cr.stroke()
+        elif kind == "mosaic":
+            # Crisp 3x3 checkerboard inside 12x12 frame
+            cell = 3.6
+            ox, oy = 2.6, 2.6
+            for ry in range(3):
+                for rx in range(3):
+                    if (rx + ry) % 2 == 0:
+                        cr.rectangle(ox + rx * cell, oy + ry * cell, cell - 0.3, cell - 0.3)
+                        cr.fill()
+            cr.set_line_width(1.2)
+            draw_rounded_rect(cr, 2.1, 2.1, 11.8, 11.8, 1.8)
+            cr.stroke()
+        elif kind == "text":
+            cr.move_to(3.2, 3.4)
+            cr.line_to(12.8, 3.4)
+            cr.move_to(8.0, 3.4)
+            cr.line_to(8.0, 13.0)
+            cr.move_to(5.8, 13.0)
+            cr.line_to(10.2, 13.0)
+            cr.stroke()
+        elif kind.startswith("dot-"):
+            rad = float(kind.split("-")[1])
+            cr.arc(w * 0.5, h * 0.5, rad, 0.0, math.tau)
+            cr.fill()
+
+    area.set_draw_func(on_draw)
+    return area
 
 
 def notify(title: str, body: str) -> None:
@@ -423,23 +655,27 @@ def render_annotation(
         txt = ann["text"]
         if not txt:
             return
-        font_sz = ann["font_size"] * ((scale_x + scale_y) * 0.5)
-        cr.select_font_face("Inter", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-        cr.set_font_size(font_sz)
+        font_px = max(10.0, ann["font_size"] * ((scale_x + scale_y) * 0.5))
+        layout = PangoCairo.create_layout(cr)
+        desc = Pango.FontDescription.from_string("IBM Plex Sans Bold")
+        desc.set_absolute_size(int(round(font_px * Pango.SCALE)))
+        layout.set_font_description(desc)
+        layout.set_text(txt, -1)
+        _lw, lh = layout.get_pixel_size()
         x = tx(ann["x"])
-        y = ty(ann["y"])
+        y = ty(ann["y"]) - lh * 0.8
         # Subtle dark halo for readability on any background
-        cr.set_source_rgba(0, 0, 0, 0.55)
+        cr.set_source_rgba(0, 0, 0, 0.50)
         for ox, oy in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
             cr.move_to(x + ox, y + oy)
-            cr.show_text(txt)
+            PangoCairo.show_layout(cr, layout)
         cr.set_source_rgb(*col)
         cr.move_to(x, y)
-        cr.show_text(txt)
+        PangoCairo.show_layout(cr, layout)
 
 
 class SnipOverlayWindow(Gtk.ApplicationWindow):
-    HANDLE_RADIUS = 4.5
+    HANDLE_RADIUS = 4.0
     HANDLE_HIT = 10.0
 
     def __init__(
@@ -449,6 +685,7 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         mon_pil: Image.Image,
         mon_geom: Gdk.Rectangle,
         is_primary: bool = False,
+        dark_mode: bool = True,
     ):
         super().__init__(application=app, title="Pantheon Snip")
         self.snip_app = app
@@ -459,6 +696,7 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         self.mon_h = mon_geom.height
         self.img_w, self.img_h = mon_pil.size
         self._is_primary = is_primary
+        self.dark_mode = dark_mode
 
         self.set_decorated(False)
         self.set_default_size(mon_geom.width, mon_geom.height)
@@ -531,98 +769,139 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         self.fullscreen_on_monitor(monitor)
 
     def _build_toolbar(self) -> Gtk.Box:
-        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
-        bar.add_css_class("snip-toolbar")
+        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
 
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        bar.add_css_class("snip-popover")
+
+        # Group 1: Annotations (crisp 16px elementary symbolic icons)
         self._tool_buttons: dict[str, Gtk.Button] = {}
         tools = [
-            ("rect", "▭", "矩形 (1)"),
-            ("ellipse", "◯", "椭圆 (2)"),
-            ("arrow", "↗", "箭头 (3)"),
-            ("brush", "✎", "画笔 (4)"),
-            ("mosaic", "▦", "马赛克 (5)"),
-            ("text", "T", "文字 (6)"),
+            ("rect", "矩形 (1)"),
+            ("ellipse", "椭圆 (2)"),
+            ("arrow", "箭头 (3)"),
+            ("brush", "画笔 (4)"),
+            ("mosaic", "马赛克 (5)"),
+            ("text", "文字 (6)"),
         ]
-        for tid, label, tip in tools:
-            btn = Gtk.Button(label=label)
+        for tid, tip in tools:
+            btn = Gtk.Button()
+            btn.set_child(make_symbolic_tool_icon(tid))
             btn.add_css_class("snip-tool-btn")
             btn.set_tooltip_text(tip)
             btn.connect("clicked", lambda _b, t=tid: self._toggle_tool(t))
             bar.append(btn)
             self._tool_buttons[tid] = btn
 
-        undo_btn = Gtk.Button(label="↶")
-        undo_btn.add_css_class("snip-tool-btn")
-        undo_btn.set_tooltip_text("撤销 (Ctrl+Z)")
-        undo_btn.connect("clicked", lambda _b: self._undo())
-        bar.append(undo_btn)
-
-        # Color swatches
         sep0 = Gtk.Box()
         sep0.add_css_class("snip-sep")
         bar.append(sep0)
 
-        self._swatch_buttons: list[Gtk.Button] = []
-        for idx, (_hex_col, _rgb) in enumerate(PALETTE):
-            sw = Gtk.Button()
-            sw.set_valign(Gtk.Align.CENTER)
-            sw.set_halign(Gtk.Align.CENTER)
-            sw.set_size_request(16, 16)
-            sw.add_css_class("snip-swatch")
-            sw.add_css_class(f"snip-swatch-{idx}")
-            if idx == self.color_idx:
-                sw.add_css_class("selected")
-            sw.connect("clicked", lambda _b, i=idx: self._select_color(i))
-            bar.append(sw)
-            self._swatch_buttons.append(sw)
-
-        # Stroke width toggle
-        self._stroke_btn = Gtk.Button(label="●")
-        self._stroke_btn.add_css_class("snip-tool-btn")
-        self._stroke_btn.set_tooltip_text("切换粗细")
-        self._stroke_btn.connect("clicked", lambda _b: self._cycle_stroke())
-        bar.append(self._stroke_btn)
+        # Group 2: Undo
+        self._undo_btn = Gtk.Button()
+        self._undo_btn.set_child(Gtk.Image.new_from_icon_name("edit-undo-symbolic"))
+        self._undo_btn.add_css_class("snip-tool-btn")
+        self._undo_btn.set_tooltip_text("撤销 (Ctrl+Z)")
+        self._undo_btn.set_sensitive(False)
+        self._undo_btn.connect("clicked", lambda _b: self._undo())
+        bar.append(self._undo_btn)
 
         sep1 = Gtk.Box()
         sep1.add_css_class("snip-sep")
         bar.append(sep1)
 
-        # Satty advanced editor handoff
-        satty_btn = Gtk.Button(label="高级")
+        # Group 3: Pin · Satty · Save
+        pin_btn = Gtk.Button()
+        pin_btn.set_child(Gtk.Image.new_from_icon_name("view-pin-symbolic"))
+        pin_btn.add_css_class("snip-tool-btn")
+        pin_btn.set_tooltip_text("贴到屏幕 (T)")
+        pin_btn.connect("clicked", lambda _b: self._action_pin())
+        bar.append(pin_btn)
+
+        satty_btn = Gtk.Button()
+        satty_btn.set_child(Gtk.Image.new_from_icon_name("document-edit-symbolic"))
         satty_btn.add_css_class("snip-tool-btn")
         satty_btn.set_tooltip_text("在 Satty 中高级标注")
         satty_btn.connect("clicked", lambda _b: self._action_satty())
         bar.append(satty_btn)
 
-        # Pin to screen (Snipaste signature!)
-        pin_btn = Gtk.Button(label="贴图")
-        pin_btn.add_css_class("snip-tool-btn")
-        pin_btn.set_tooltip_text("贴到屏幕 (T / Ctrl+T)")
-        pin_btn.connect("clicked", lambda _b: self._action_pin())
-        bar.append(pin_btn)
-
-        # Save
-        save_btn = Gtk.Button(label="保存")
+        save_btn = Gtk.Button()
+        save_btn.set_child(Gtk.Image.new_from_icon_name("document-save-symbolic"))
         save_btn.add_css_class("snip-tool-btn")
         save_btn.set_tooltip_text("保存到图片目录 (Ctrl+S)")
         save_btn.connect("clicked", lambda _b: self._action_save())
         bar.append(save_btn)
 
-        # Cancel
-        cancel_btn = Gtk.Button(label="✕")
+        sep2 = Gtk.Box()
+        sep2.add_css_class("snip-sep")
+        bar.append(sep2)
+
+        # Group 4: Cancel · Copy (Blueberry .suggested-action)
+        cancel_btn = Gtk.Button()
+        cancel_btn.set_child(Gtk.Image.new_from_icon_name("window-close-symbolic"))
         cancel_btn.add_css_class("snip-btn-cancel")
         cancel_btn.set_tooltip_text("取消 (Esc)")
         cancel_btn.connect("clicked", lambda _b: self.snip_app.quit_all())
         bar.append(cancel_btn)
 
-        # Copy / Confirm
-        ok_btn = Gtk.Button(label="✓ 复制")
+        ok_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        ok_box.set_halign(Gtk.Align.CENTER)
+        ok_box.set_valign(Gtk.Align.CENTER)
+        ok_icon = Gtk.Image.new_from_icon_name("edit-copy-symbolic")
+        ok_icon.set_pixel_size(14)
+        ok_label = Gtk.Label(label="复制")
+        ok_box.append(ok_icon)
+        ok_box.append(ok_label)
+        ok_btn = Gtk.Button()
+        ok_btn.set_child(ok_box)
         ok_btn.add_css_class("snip-btn-confirm")
         ok_btn.set_tooltip_text("复制到剪贴板 (Enter / 双击)")
         ok_btn.connect("clicked", lambda _b: self._action_copy())
         bar.append(ok_btn)
 
-        return bar
+        # Contextual sub-bar (shown only when an annotation tool is active)
+        self.subbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
+        self.subbar.add_css_class("snip-subbar")
+        self.subbar.set_halign(Gtk.Align.START)
+        self.subbar.set_visible(False)
+
+        self._swatch_buttons: list[Gtk.Button] = []
+        swatch_names = ["Strawberry", "Orange", "Banana", "Lime", "Blueberry", "Black"]
+        for idx, (_hex_col, _rgb) in enumerate(PALETTE):
+            sw = Gtk.Button()
+            sw.set_valign(Gtk.Align.CENTER)
+            sw.set_halign(Gtk.Align.CENTER)
+            sw.set_size_request(18, 18)
+            sw.add_css_class("snip-swatch")
+            sw.add_css_class(f"snip-swatch-{idx}")
+            sw.set_tooltip_text(swatch_names[idx])
+            if idx == self.color_idx:
+                sw.add_css_class("selected")
+            sw.connect("clicked", lambda _b, i=idx: self._select_color(i))
+            self.subbar.append(sw)
+            self._swatch_buttons.append(sw)
+
+        sub_sep = Gtk.Box()
+        sub_sep.add_css_class("snip-sep")
+        self.subbar.append(sub_sep)
+
+        self._stroke_buttons: list[Gtk.Button] = []
+        stroke_specs = [("dot-2.0", "细"), ("dot-3.3", "中"), ("dot-4.8", "粗")]
+        for idx, (icon_kind, tip) in enumerate(stroke_specs):
+            sb = Gtk.Button()
+            sb.set_child(make_symbolic_tool_icon(icon_kind))
+            sb.add_css_class("snip-stroke-btn")
+            sb.set_tooltip_text(f"线条粗细：{tip}")
+            if idx == self.stroke_idx:
+                sb.add_css_class("active")
+            sb.connect("clicked", lambda _b, i=idx: self._select_stroke(i))
+            self.subbar.append(sb)
+            self._stroke_buttons.append(sb)
+
+        wrap.append(bar)
+        wrap.append(self.subbar)
+        self._main_bar = bar
+        return wrap
 
     def _toggle_tool(self, tid: str) -> None:
         self._commit_text_entry()
@@ -632,6 +911,8 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
                 b.add_css_class("active")
             else:
                 b.remove_css_class("active")
+        self.subbar.set_visible(self.tool != "select")
+        self._update_toolbar_position()
         self.drawing_area.queue_draw()
 
     def _select_color(self, idx: int) -> None:
@@ -642,15 +923,22 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
             else:
                 b.remove_css_class("selected")
 
-    def _cycle_stroke(self) -> None:
-        self.stroke_idx = (self.stroke_idx + 1) % len(STROKE_SIZES)
-        labels = ["•", "●", "⬤"]
-        self._stroke_btn.set_label(labels[self.stroke_idx])
+    def _select_stroke(self, idx: int) -> None:
+        self.stroke_idx = idx
+        for i, b in enumerate(self._stroke_buttons):
+            if i == idx:
+                b.add_css_class("active")
+            else:
+                b.remove_css_class("active")
+
+    def _sync_undo_state(self) -> None:
+        self._undo_btn.set_sensitive(len(self.annotations) > 0)
 
     def _undo(self) -> None:
         self._commit_text_entry()
         if self.annotations:
             self.annotations.pop()
+            self._sync_undo_state()
             self.drawing_area.queue_draw()
 
     def clear_selection(self) -> None:
@@ -661,6 +949,8 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         self.tool = "select"
         for b in self._tool_buttons.values():
             b.remove_css_class("active")
+        self.subbar.set_visible(False)
+        self._sync_undo_state()
         self.toolbar.set_visible(False)
         self.drawing_area.queue_draw()
 
@@ -677,13 +967,13 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         self.toolbar.set_margin_start(0)
         self.toolbar.set_margin_top(0)
         _, nat = self.toolbar.get_preferred_size()
-        tb_w = max(nat.width, 460)
+        tb_w = max(nat.width, 430)
         tb_h = max(nat.height, 40)
 
         w = self.drawing_area.get_width() or self.mon_w
         h = self.drawing_area.get_height() or self.mon_h
 
-        # Snipaste style: right-aligned under selection, flip above if near bottom
+        # Right-aligned under selection, flip above if near bottom
         tx = x2 - tb_w
         tx = max(10, min(w - tb_w - 10, tx))
         ty = y2 + 10
@@ -873,6 +1163,7 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         if self.drag_mode == "draw" and self.active_ann is not None:
             self.annotations.append(self.active_ann)
             self.active_ann = None
+            self._sync_undo_state()
         elif self.drag_mode == "new" and self.sel:
             if (self.sel[2] - self.sel[0]) < 6 or (self.sel[3] - self.sel[1]) < 6:
                 self.sel = None
@@ -920,6 +1211,7 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         self.overlay.remove_overlay(self.text_entry)
         self.text_entry = None
         self.text_pos = None
+        self._sync_undo_state()
         self.drawing_area.queue_draw()
 
     def _current_pixel_hex(self) -> tuple[int, int, str, tuple[int, int, int]]:
@@ -1053,11 +1345,11 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         cr.rectangle(ix1, iy1, irw, irh)
         cr.clip()
 
-        # 4 soft translucent edge gradients (dark outer rim -> subtle cool light sheen -> transparent)
+        # 4 soft translucent edge gradients (subtle Slate rim -> elementary Blueberry sheen -> transparent)
         # Top edge
         pat = cairo.LinearGradient(0, iy1, 0, iy1 + band)
-        pat.add_color_stop_rgba(0.0, 0.04, 0.06, 0.10, dark_a)
-        pat.add_color_stop_rgba(0.32, 0.72, 0.88, 1.0, light_a)
+        pat.add_color_stop_rgba(0.0, 0.055, 0.078, 0.122, dark_a)
+        pat.add_color_stop_rgba(0.32, *BLUEBERRY_300, light_a)
         pat.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0)
         cr.set_source(pat)
         cr.rectangle(ix1, iy1, irw, band)
@@ -1065,8 +1357,8 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
 
         # Bottom edge
         pat = cairo.LinearGradient(0, iy2, 0, iy2 - band)
-        pat.add_color_stop_rgba(0.0, 0.04, 0.06, 0.10, dark_a)
-        pat.add_color_stop_rgba(0.32, 0.72, 0.88, 1.0, light_a)
+        pat.add_color_stop_rgba(0.0, 0.055, 0.078, 0.122, dark_a)
+        pat.add_color_stop_rgba(0.32, *BLUEBERRY_300, light_a)
         pat.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0)
         cr.set_source(pat)
         cr.rectangle(ix1, iy2 - band, irw, band)
@@ -1074,8 +1366,8 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
 
         # Left edge
         pat = cairo.LinearGradient(ix1, 0, ix1 + band, 0)
-        pat.add_color_stop_rgba(0.0, 0.04, 0.06, 0.10, dark_a)
-        pat.add_color_stop_rgba(0.32, 0.72, 0.88, 1.0, light_a)
+        pat.add_color_stop_rgba(0.0, 0.055, 0.078, 0.122, dark_a)
+        pat.add_color_stop_rgba(0.32, *BLUEBERRY_300, light_a)
         pat.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0)
         cr.set_source(pat)
         cr.rectangle(ix1, iy1, band, irh)
@@ -1083,15 +1375,15 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
 
         # Right edge
         pat = cairo.LinearGradient(ix2, 0, ix2 - band, 0)
-        pat.add_color_stop_rgba(0.0, 0.04, 0.06, 0.10, dark_a)
-        pat.add_color_stop_rgba(0.32, 0.72, 0.88, 1.0, light_a)
+        pat.add_color_stop_rgba(0.0, 0.055, 0.078, 0.122, dark_a)
+        pat.add_color_stop_rgba(0.32, *BLUEBERRY_300, light_a)
         pat.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0)
         cr.set_source(pat)
         cr.rectangle(ix2 - band, iy1, band, irh)
         cr.fill()
 
-        # Subtle glowing inner hairline contracting smoothly
-        cr.set_source_rgba(0.36, 0.80, 1.0, 0.65 * fade)
+        # Subtle elementary Blueberry inner hairline contracting smoothly
+        cr.set_source_rgba(*BLUEBERRY_500, 0.72 * fade)
         cr.set_line_width(1.5)
         cr.rectangle(ix1 + 0.75, iy1 + 0.75, max(0.0, irw - 1.5), max(0.0, irh - 1.5))
         cr.stroke()
@@ -1181,24 +1473,53 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         cell = 10
         mag_w = grid * cell
         mag_h = grid * cell
+        pad = 6
         info_h = 38
-        box_w = mag_w
-        box_h = mag_h + info_h
+        box_w = mag_w + pad * 2
+        box_h = pad + mag_h + info_h
 
-        lx = mx + 20
-        ly = my + 20
+        lx = mx + 18
+        ly = my + 18
         if lx + box_w > w - 10:
-            lx = mx - box_w - 20
+            lx = mx - box_w - 18
         if ly + box_h > h - 10:
-            ly = my - box_h - 20
+            ly = my - box_h - 18
 
-        # Shadow + outer rounded clip
+        if self.dark_mode:
+            bg_col = (0.200, 0.200, 0.200)       # #333333
+            bdr_col = (0.0, 0.0, 0.0, 0.75)
+            bevel_col = (1.0, 1.0, 1.0, 0.12)
+            vp_bdr = (0.0, 0.0, 0.0, 0.55)
+            fg_main = (0.980, 0.980, 0.980)      # #fafafa
+            fg_sub = (0.671, 0.675, 0.682, 0.95)  # #abacae
+            sw_bdr = (1.0, 1.0, 1.0, 0.25)
+        else:
+            bg_col = (0.980, 0.980, 0.980)       # #fafafa
+            bdr_col = (0.0, 0.0, 0.0, 0.22)
+            bevel_col = (1.0, 1.0, 1.0, 0.85)
+            vp_bdr = (0.0, 0.0, 0.0, 0.16)
+            fg_main = (0.200, 0.200, 0.200)      # #333333
+            fg_sub = (0.400, 0.400, 0.400, 0.95)  # #666666
+            sw_bdr = (0.0, 0.0, 0.0, 0.22)
+
         cr.save()
-        cr.set_source_rgba(0, 0, 0, 0.55)
-        cr.rectangle(lx - 2, ly - 2, box_w + 4, box_h + 4)
+
+        # Soft elementary popover drop shadow
+        for dy_s, alpha_s, grow in [(4.0, 0.12, 3.0), (2.0, 0.16, 1.5)]:
+            draw_rounded_rect(cr, lx - grow, ly + dy_s - grow * 0.5, box_w + grow * 2, box_h + grow * 2, 10.0)
+            cr.set_source_rgba(0.0, 0.0, 0.0, alpha_s if not self.dark_mode else alpha_s * 1.8)
+            cr.fill()
+
+        # Outer elementary popover card
+        draw_rounded_rect(cr, lx, ly, box_w, box_h, 8.0)
+        cr.set_source_rgb(*bg_col)
         cr.fill()
 
-        # Draw zoomed pixel cells
+        # Zoomed pixel viewport clipped to 4px rounded rect
+        vx, vy = lx + pad, ly + pad
+        cr.save()
+        draw_rounded_rect(cr, vx, vy, mag_w, mag_h, 4.0)
+        cr.clip()
         half = grid // 2
         for dy in range(-half, half + 1):
             for dx in range(-half, half + 1):
@@ -1206,50 +1527,60 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
                 sy = max(0, min(self.img_h - 1, py + dy))
                 pr, pg, pb, _ = self.mon_pil.getpixel((sx, sy))
                 cr.set_source_rgb(pr / 255.0, pg / 255.0, pb / 255.0)
-                cr.rectangle(lx + (dx + half) * cell, ly + (dy + half) * cell, cell, cell)
+                cr.rectangle(vx + (dx + half) * cell, vy + (dy + half) * cell, cell, cell)
                 cr.fill()
 
-        # Crosshair highlight on center pixel
-        cx = lx + half * cell
-        cy = ly + half * cell
-        cr.set_source_rgba(0.0, 0.659, 1.0, 0.45)
-        cr.rectangle(lx, cy, mag_w, cell)
-        cr.rectangle(cx, ly, cell, mag_h)
+        # Subtle Blueberry crosshair reticle on center pixel
+        cx = vx + half * cell
+        cy = vy + half * cell
+        cr.set_source_rgba(*BLUEBERRY_500, 0.22)
+        cr.rectangle(vx, cy, mag_w, cell)
+        cr.rectangle(cx, vy, cell, mag_h)
         cr.fill()
-        cr.set_source_rgb(0.0, 0.659, 1.0)
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.80)
+        cr.set_line_width(1.0)
+        cr.rectangle(cx + 1.5, cy + 1.5, cell - 3.0, cell - 3.0)
+        cr.stroke()
+        cr.set_source_rgb(*BLUEBERRY_500)
         cr.set_line_width(1.5)
-        cr.rectangle(cx + 0.5, cy + 0.5, cell - 1, cell - 1)
+        cr.rectangle(cx + 0.5, cy + 0.5, cell - 1.0, cell - 1.0)
+        cr.stroke()
+        cr.restore()
+
+        # Viewport hairline border
+        draw_rounded_rect(cr, vx + 0.5, vy + 0.5, mag_w - 1.0, mag_h - 1.0, 4.0)
+        cr.set_source_rgba(*vp_bdr)
+        cr.set_line_width(1.0)
         cr.stroke()
 
-        # Info bar underneath
-        cr.set_source_rgba(20 / 255.0, 22 / 255.0, 28 / 255.0, 0.94)
-        cr.rectangle(lx, ly + mag_h, box_w, info_h)
-        cr.fill()
-
-        # Swatch
+        # Footer: rounded swatch + Maple Mono NF CN HEX + coordinates (PangoCairo for crisp CJK fallback)
+        fy = vy + mag_h
+        draw_rounded_rect(cr, vx + 1.0, fy + 7.0, 12.0, 12.0, 3.0)
         cr.set_source_rgb(rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0)
-        cr.rectangle(lx + 7, ly + mag_h + 7, 11, 11)
-        cr.fill()
-        cr.set_source_rgba(1, 1, 1, 0.5)
+        cr.fill_preserve()
+        cr.set_source_rgba(*sw_bdr)
         cr.set_line_width(1.0)
-        cr.rectangle(lx + 7, ly + mag_h + 7, 11, 11)
         cr.stroke()
 
-        cr.select_font_face("monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-        cr.set_font_size(11.0)
-        cr.set_source_rgb(0.95, 0.97, 1.0)
-        cr.move_to(lx + 23, ly + mag_h + 16)
-        cr.show_text(hex_col)
+        hex_layout, _hw, hh = make_pango_layout(cr, hex_col, "Maple Mono NF CN Bold 8.5")
+        cr.set_source_rgb(*fg_main)
+        cr.move_to(vx + 18.0, fy + 7.0 + (12.0 - hh) * 0.5)
+        PangoCairo.show_layout(cr, hex_layout)
 
-        cr.set_font_size(10.0)
-        cr.set_source_rgba(0.75, 0.80, 0.88, 0.92)
-        cr.move_to(lx + 7, ly + mag_h + 31)
-        cr.show_text(f"{px},{py}  C复制")
+        sub_layout, _sw, _sh = make_pango_layout(cr, f"{px}, {py} · C 复制", "IBM Plex Sans 7.5")
+        cr.set_source_rgba(*fg_sub)
+        cr.move_to(vx + 1.0, fy + 21.5)
+        PangoCairo.show_layout(cr, sub_layout)
 
-        # Border
-        cr.set_source_rgba(1, 1, 1, 0.35)
+        # Elementary top inner bevel + outer hairline border
+        draw_rounded_rect(cr, lx + 1.0, ly + 1.0, box_w - 2.0, box_h - 2.0, 7.0)
+        cr.set_source_rgba(*bevel_col)
         cr.set_line_width(1.0)
-        cr.rectangle(lx + 0.5, ly + 0.5, box_w - 1, box_h - 1)
+        cr.stroke()
+
+        draw_rounded_rect(cr, lx + 0.5, ly + 0.5, box_w - 1.0, box_h - 1.0, 8.0)
+        cr.set_source_rgba(*bdr_col)
+        cr.set_line_width(1.0)
         cr.stroke()
         cr.restore()
 
@@ -1279,7 +1610,7 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         elif self.sel and (self.sel[2] - self.sel[0]) >= 2 and (self.sel[3] - self.sel[1]) >= 2:
             x1, y1, x2, y2 = self.sel
             cr.save()
-            cr.set_source_rgba(0, 0, 0, 0.44)
+            cr.set_source_rgba(0.055, 0.078, 0.122, 0.38)
             cr.rectangle(0, 0, w, y1)
             cr.rectangle(0, y2, w, h - y2)
             cr.rectangle(0, y1, x1, y2 - y1)
@@ -1297,11 +1628,18 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
                 render_annotation(cr, self.active_ann, self.mon_pil, 1.0, 1.0)
             cr.restore()
 
-            # 4. Crisp Snipaste cyan border + 8 resize handles
+            # 4. Authentic elementary Blueberry selection border + subtle inner white hairline
             cr.save()
-            cr.set_source_rgb(0.0, 0.659, 1.0)
+            sel_w = max(0.0, x2 - x1)
+            sel_h = max(0.0, y2 - y1)
+            if sel_w > 4.0 and sel_h > 4.0:
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.65)
+                cr.set_line_width(1.0)
+                cr.rectangle(x1 + 1.75, y1 + 1.75, sel_w - 3.5, sel_h - 3.5)
+                cr.stroke()
+            cr.set_source_rgb(*BLUEBERRY_500)
             cr.set_line_width(1.5)
-            cr.rectangle(x1 + 0.75, y1 + 0.75, max(0.0, x2 - x1 - 1.5), max(0.0, y2 - y1 - 1.5))
+            cr.rectangle(x1 + 0.75, y1 + 0.75, max(0.0, sel_w - 1.5), max(0.0, sel_h - 1.5))
             cr.stroke()
 
             if self.tool == "select":
@@ -1316,47 +1654,70 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
                     (x1, y2),
                     (x1, my),
                 ]:
+                    # Subtle elementary drop shadow under handle
+                    cr.arc(hx, hy + 1.0, self.HANDLE_RADIUS + 0.5, 0, math.tau)
+                    cr.set_source_rgba(0.0, 0.0, 0.0, 0.28)
+                    cr.fill()
+                    # Crisp white dot with 1.5px Blueberry stroke
                     cr.arc(hx, hy, self.HANDLE_RADIUS, 0, math.tau)
-                    cr.set_source_rgb(1, 1, 1)
+                    cr.set_source_rgb(1.0, 1.0, 1.0)
                     cr.fill_preserve()
-                    cr.set_source_rgb(0.0, 0.659, 1.0)
+                    cr.set_source_rgb(*BLUEBERRY_500)
                     cr.set_line_width(1.5)
                     cr.stroke()
             cr.restore()
 
-            # 5. Live dimensions pill badge (Snipaste top-left)
+            # 5. Native elementary popover dimension pill (W × H)
             pw = int(round((x2 - x1) * self.img_w / w))
             ph = int(round((y2 - y1) * self.img_h / h))
             badge_txt = f"{pw} × {ph}"
             cr.save()
-            cr.select_font_face("monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-            cr.set_font_size(12.0)
-            ext = cr.text_extents(badge_txt)
-            bw = ext.width + 16
-            bh = 24
-            bx = max(6.0, min(w - bw - 6.0, x1))
-            by = y1 - bh - 6
-            if by < 6:
-                by = y1 + 6
-            # Rounded pill
-            r = 6.0
-            cr.new_sub_path()
-            cr.arc(bx + bw - r, by + r, r, -math.pi / 2, 0)
-            cr.arc(bx + bw - r, by + bh - r, r, 0, math.pi / 2)
-            cr.arc(bx + r, by + bh - r, r, math.pi / 2, math.pi)
-            cr.arc(bx + r, by + r, r, math.pi, 3 * math.pi / 2)
-            cr.close_path()
-            cr.set_source_rgba(20 / 255.0, 22 / 255.0, 28 / 255.0, 0.88)
-            cr.fill_preserve()
-            cr.set_source_rgba(1, 1, 1, 0.14)
+            badge_layout, tw, th = make_pango_layout(cr, badge_txt, "IBM Plex Sans SemiBold 8.5")
+            bw = tw + 18.0
+            bh = 24.0
+            bx = max(8.0, min(w - bw - 8.0, x1))
+            by = y1 - bh - 8.0
+            if by < 8.0:
+                by = y1 + 8.0
+
+            if self.dark_mode:
+                p_bg = (0.200, 0.200, 0.200)
+                p_bdr = (0.0, 0.0, 0.0, 0.75)
+                p_bevel = (1.0, 1.0, 1.0, 0.12)
+                p_fg = (0.980, 0.980, 0.980)
+                sh_a = 0.34
+            else:
+                p_bg = (0.980, 0.980, 0.980)
+                p_bdr = (0.0, 0.0, 0.0, 0.20)
+                p_bevel = (1.0, 1.0, 1.0, 0.85)
+                p_fg = (0.200, 0.200, 0.200)
+                sh_a = 0.16
+
+            # Soft drop shadow
+            draw_rounded_rect(cr, bx - 0.5, by + 1.5, bw + 1.0, bh + 1.0, 6.5)
+            cr.set_source_rgba(0.0, 0.0, 0.0, sh_a)
+            cr.fill()
+            # Surface fill
+            draw_rounded_rect(cr, bx, by, bw, bh, 6.0)
+            cr.set_source_rgb(*p_bg)
+            cr.fill()
+            # Top bevel highlight
+            draw_rounded_rect(cr, bx + 1.0, by + 1.0, bw - 2.0, bh - 2.0, 5.0)
+            cr.set_source_rgba(*p_bevel)
             cr.set_line_width(1.0)
             cr.stroke()
-            cr.set_source_rgb(0.95, 0.97, 1.0)
-            cr.move_to(bx + 8, by + 16)
-            cr.show_text(badge_txt)
+            # Outer hairline border
+            draw_rounded_rect(cr, bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 6.0)
+            cr.set_source_rgba(*p_bdr)
+            cr.set_line_width(1.0)
+            cr.stroke()
+            # Centered tabular label
+            cr.set_source_rgb(*p_fg)
+            cr.move_to(bx + (bw - tw) * 0.5, by + (bh - th) * 0.5)
+            PangoCairo.show_layout(cr, badge_layout)
             cr.restore()
         else:
-            cr.set_source_rgba(0, 0, 0, 0.42)
+            cr.set_source_rgba(0.055, 0.078, 0.122, 0.36)
             cr.rectangle(0, 0, w, h)
             cr.fill()
             if self.hover_active:
@@ -1364,20 +1725,30 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
 
 
 class SnipApp(Gtk.Application):
-    def __init__(self, full_img: Image.Image):
+    def __init__(self, full_img: Image.Image, theme_override: str | None = None):
         super().__init__(
             application_id="io.pantheon.snip",
             flags=Gio.ApplicationFlags.NON_UNIQUE,
         )
         self.full_img = full_img
+        self.theme_override = theme_override
+        self.dark_mode = True
         self.windows_list: list[SnipOverlayWindow] = []
         self.anim_guard: GalaAnimationGuard | None = None
         self._restore_timer_id = 0
         self._quitting = False
 
     def do_activate(self) -> None:
+        self.dark_mode = detect_dark_mode(self.theme_override)
+        gtk_settings = Gtk.Settings.get_default()
+        if gtk_settings is not None:
+            try:
+                gtk_settings.set_property("gtk-application-prefer-dark-theme", self.dark_mode)
+            except Exception:
+                pass
+
         provider = Gtk.CssProvider()
-        provider.load_from_data(SNIP_CSS)
+        provider.load_from_data(build_snip_css(self.dark_mode))
         display = Gdk.Display.get_default()
         assert display is not None
         Gtk.StyleContext.add_provider_for_display(
@@ -1427,7 +1798,14 @@ class SnipApp(Gtk.Application):
             cx2 = max(cx1 + 1, min(img_w, int(round((g.x - min_x + g.width) * sx))))
             cy2 = max(cy1 + 1, min(img_h, int(round((g.y - min_y + g.height) * sy))))
             mon_pil = self.full_img.crop((cx1, cy1, cx2, cy2))
-            win = SnipOverlayWindow(self, m, mon_pil, g, is_primary=(i == primary_idx))
+            win = SnipOverlayWindow(
+                self,
+                m,
+                mon_pil,
+                g,
+                is_primary=(i == primary_idx),
+                dark_mode=self.dark_mode,
+            )
             self.windows_list.append(win)
             if i == primary_idx:
                 primary_win = win
@@ -1519,8 +1897,9 @@ class SnipApp(Gtk.Application):
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Snipaste-style GTK4 screenshot tool for Pantheon 8 Wayland")
+    parser = argparse.ArgumentParser(description="elementary OS 8 native GTK4 screenshot & annotation tool")
     parser.add_argument("--image", help="Test mode: load an existing PNG instead of portal capture")
+    parser.add_argument("--theme", choices=["auto", "light", "dark"], default="auto", help="Override light/dark UI theme")
     args = parser.parse_args()
 
     runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
@@ -1538,7 +1917,8 @@ def main() -> int:
         else:
             full_img = capture_portal_screenshot()
 
-        app = SnipApp(full_img)
+        theme_override = None if args.theme == "auto" else args.theme
+        app = SnipApp(full_img, theme_override=theme_override)
         return app.run(None)
     finally:
         if app is not None and app.anim_guard is not None:
