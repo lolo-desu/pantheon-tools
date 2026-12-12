@@ -718,8 +718,9 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         self.img_w, self.img_h = mon_pil.size
         self._is_primary = is_primary
         self.dark_mode = dark_mode
-        self._scrim_active = True
-        self._first_draw_cb = None
+        self.mon_geom = mon_geom
+        self._ever_entered = False
+        self._presented = False
 
         self.set_decorated(False)
         self.set_default_size(mon_geom.width, mon_geom.height)
@@ -1030,6 +1031,7 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         return None
 
     def _on_enter(self, _ctrl: Gtk.EventControllerMotion, x: float, y: float) -> None:
+        self._ever_entered = True
         self.mouse_pos = (x, y)
         self.hover_active = True
         if not self.sel:
@@ -1068,6 +1070,10 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         self.hover_active = False
         if not self.sel:
             self.drawing_area.queue_draw()
+        if self._is_primary and not self.drag_mode:
+            w = float(self.drawing_area.get_width() or self.mon_w)
+            h = float(self.drawing_area.get_height() or self.mon_h)
+            self.snip_app.maybe_present_secondary_for_exit(self.mouse_pos[0], self.mouse_pos[1], w, h)
 
     def _on_drag_begin(self, gesture: Gtk.GestureDrag, x: float, y: float) -> None:
         gesture.set_state(Gtk.EventSequenceState.CLAIMED)
@@ -1614,19 +1620,12 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
     def _on_draw(self, _area: Gtk.DrawingArea, cr: cairo.Context, w: int, h: int) -> None:
         if w <= 0 or h <= 0:
             return
-        if self._first_draw_cb is not None:
-            cb = self._first_draw_cb
-            self._first_draw_cb = None
-            GLib.idle_add(cb)
         # 1. Draw frozen desktop image
         cr.save()
         cr.scale(w / self.img_w, h / self.img_h)
         cr.set_source_surface(self.mon_surf, 0, 0)
         cr.paint()
         cr.restore()
-
-        if not self._scrim_active:
-            return
 
         # 2. Dim outside selection
         if self.pulse_start_us is not None and self.pulse_rect is not None:
@@ -1768,6 +1767,9 @@ class SnipApp(Gtk.Application):
         self.theme_override = theme_override
         self.dark_mode = True
         self.windows_list: list[SnipOverlayWindow] = []
+        self._primary_win: SnipOverlayWindow | None = None
+        self._secondary_wins: list[SnipOverlayWindow] = []
+        self._secondary_presented = False
         self.anim_guard: GalaAnimationGuard | None = None
         self._restore_timer_id = 0
         self._quitting = False
@@ -1843,58 +1845,85 @@ class SnipApp(Gtk.Application):
             else:
                 secondary_wins.append(win)
 
-        primary_presented = False
-        pending_secondary = len(secondary_wins)
+        self._primary_win = primary_win
+        self._secondary_wins = secondary_wins
+        self._secondary_presented = False
 
-        def finish_present_primary() -> bool:
-            nonlocal primary_presented
-            if primary_presented or self._quitting:
+        def check_cursor_on_secondary() -> bool:
+            if self._quitting or self._secondary_presented or not self._secondary_wins:
                 return False
-            primary_presented = True
-            for w in self.windows_list:
-                w._scrim_active = True
-            if primary_win is not None:
-                primary_win.present()
-            for w in secondary_wins:
-                w.drawing_area.queue_draw()
-            display.sync()
-            if self.anim_guard is not None and self.anim_guard.is_suppressed:
-                self._restore_timer_id = GLib.timeout_add(180, self._restore_after_map)
+            # On Wayland, wl_pointer.enter fires on primary_win on Frame 0 if the cursor
+            # is on the primary monitor. If it hasn't fired within 80ms, the cursor is on
+            # a secondary monitor — present secondary overlays immediately (still 0ms anim).
+            if self._primary_win is not None and not self._primary_win._ever_entered:
+                self.present_secondary_monitors()
             return False
 
-        def on_secondary_first_draw() -> bool:
-            nonlocal pending_secondary
-            pending_secondary -= 1
-            if pending_secondary <= 0:
-                display.sync()
-                # One brief tick after secondary commits its first frame guarantees
-                # primary (DP-1) maps strictly last and owns focus (hiding Wingpanel & Dock).
-                GLib.timeout_add(12, finish_present_primary)
-            return False
-
-        def present_all() -> bool:
+        def present_primary() -> bool:
             if self._quitting:
                 return False
+            # Present PRIMARY (DP-1) FIRST and ALONE so focus transitions directly onto
+            # DP-1's fullscreen overlay without a secondary monitor ever stealing focus
+            # (eliminating the 1-frame transparent Wingpanel + Dock flash on DP-1).
+            if primary_win is not None:
+                primary_win._presented = True
+                primary_win.present()
+            display.sync()
             if secondary_wins:
-                # Keep secondary visually identical to the frozen desktop until primary maps
-                # so both monitors dim in lockstep with zero staggered top-bar/dock flash.
-                for w in secondary_wins:
-                    w._scrim_active = False
-                    w._first_draw_cb = on_secondary_first_draw
-                    w.present()
-                display.sync()
-                # Safety fallback in case a secondary monitor delays its first draw callback
-                GLib.timeout_add(140, finish_present_primary)
-            else:
-                finish_present_primary()
+                GLib.timeout_add(80, check_cursor_on_secondary)
+            if self.anim_guard is not None and self.anim_guard.is_suppressed:
+                self._restore_timer_id = GLib.timeout_add(240, self._restore_after_map)
             return False
 
         if self.anim_guard.can_suppress and self.anim_guard.suppress():
             # Give Gala's main loop ~35ms to process the dconf notification before mapping
             # Frame 0 so both WindowManager.map() and PanelWindow hide run in 0ms.
-            GLib.timeout_add(35, present_all)
+            GLib.timeout_add(35, present_primary)
         else:
-            present_all()
+            present_primary()
+
+    def maybe_present_secondary_for_exit(self, mx: float, my: float, w: float, h: float) -> None:
+        if self._quitting or self._secondary_presented or not self._secondary_wins or self._primary_win is None:
+            return
+        pg = self._primary_win.mon_geom
+        edge = 48.0
+        for sw in self._secondary_wins:
+            sg = sw.mon_geom
+            if (
+                (sg.x >= pg.x + pg.width and mx >= w - edge)
+                or (sg.x + sg.width <= pg.x and mx <= edge)
+                or (sg.y >= pg.y + pg.height and my >= h - edge)
+                or (sg.y + sg.height <= pg.y and my <= edge)
+            ):
+                self.present_secondary_monitors()
+                return
+
+    def present_secondary_monitors(self) -> None:
+        if self._quitting or self._secondary_presented or not self._secondary_wins:
+            return
+        self._secondary_presented = True
+        display = Gdk.Display.get_default()
+
+        def do_present() -> bool:
+            if self._quitting:
+                return False
+            for w in self._secondary_wins:
+                if not w._presented:
+                    w._presented = True
+                    w.present()
+            if display is not None:
+                display.sync()
+            if self.anim_guard is not None and self.anim_guard.is_suppressed:
+                if self._restore_timer_id:
+                    GLib.source_remove(self._restore_timer_id)
+                self._restore_timer_id = GLib.timeout_add(180, self._restore_after_map)
+            return False
+
+        if self.anim_guard is not None and self.anim_guard.can_suppress and not self.anim_guard.is_suppressed:
+            self.anim_guard.suppress()
+            GLib.timeout_add(25, do_present)
+        else:
+            do_present()
 
     def _restore_after_map(self) -> bool:
         self._restore_timer_id = 0
@@ -1945,11 +1974,14 @@ class SnipApp(Gtk.Application):
 
         def close_windows() -> bool:
             # Close secondary monitors first and primary monitor last so primary stays focused until unmap
-            ordered = [w for w in self.windows_list if not w._is_primary] + [
-                w for w in self.windows_list if w._is_primary
+            ordered = [w for w in self.windows_list if w._presented and not w._is_primary] + [
+                w for w in self.windows_list if w._presented and w._is_primary
             ]
             for w in ordered:
                 w.close()
+            for w in self.windows_list:
+                if not w._presented:
+                    w.destroy()
             if display is not None:
                 display.sync()
             if self.anim_guard is not None and self.anim_guard.is_suppressed:
