@@ -23,10 +23,9 @@ from gi.repository import Gdk, Gio, GLib, GObject, Gtk
 from PIL import Image
 
 try:
-    gi.require_version("PantheonWayland", "1")
-    from gi.repository import PantheonWayland
-except (ValueError, ImportError):
-    PantheonWayland = None
+    from gi.repository import GLibUnix
+except ImportError:
+    GLibUnix = None
 
 
 def is_wayland_display(display: Gdk.Display | None) -> bool:
@@ -40,8 +39,8 @@ class GalaAnimationGuard:
 
     Gala 8.6.2's WindowManager.map() and animate_destroy() always animate Meta.WindowType.NORMAL
     windows (even fullscreen ones) unless Meta.Prefs.get_gnome_animations() is false
-    (org.gnome.desktop.interface enable-animations). We suppress only across the brief map (~160ms)
-    and close (~60ms) windows and always restore the user's original preference.
+    (org.gnome.desktop.interface enable-animations). We suppress only across the brief map (~220ms)
+    and close (~70ms) windows and always restore the user's original preference.
     """
 
     def __init__(self, active: bool) -> None:
@@ -91,13 +90,6 @@ class GalaAnimationGuard:
                 pass
             self._suppressed = False
         return False
-
-
-_SNIP_WINDOW_BASES = (
-    (Gtk.ApplicationWindow, PantheonWayland.ExtendedBehavior)
-    if PantheonWayland is not None
-    else (Gtk.ApplicationWindow,)
-)
 
 
 SNIP_CSS = b"""
@@ -446,7 +438,7 @@ def render_annotation(
         cr.show_text(txt)
 
 
-class SnipOverlayWindow(*_SNIP_WINDOW_BASES):
+class SnipOverlayWindow(Gtk.ApplicationWindow):
     HANDLE_RADIUS = 4.5
     HANDLE_HIT = 10.0
 
@@ -467,7 +459,6 @@ class SnipOverlayWindow(*_SNIP_WINDOW_BASES):
         self.mon_h = mon_geom.height
         self.img_w, self.img_h = mon_pil.size
         self._is_primary = is_primary
-        self._pantheon_shell_attached = False
 
         self.set_decorated(False)
         self.set_default_size(mon_geom.width, mon_geom.height)
@@ -538,28 +529,6 @@ class SnipOverlayWindow(*_SNIP_WINDOW_BASES):
         self.add_controller(key)
 
         self.fullscreen_on_monitor(monitor)
-        self.connect_after("map", self._on_map)
-
-    def _on_map(self, _widget: Gtk.Widget) -> None:
-        if self._pantheon_shell_attached or PantheonWayland is None:
-            return
-        if not is_wayland_display(self.get_display()):
-            return
-        try:
-            # connect_to_shell() runs wl_display.roundtrip(), ensuring Gala has processed
-            # xdg_toplevel + set_fullscreen before attaching ExtendedBehavior.
-            # make_modal(False) places the overlay in Gala's ModalGroup (strictly above
-            # Wingpanel top bar and Dock on all monitors) and marks it as a shell window
-            # (hidden from Dock & Alt+Tab, blocking panel/hotcorner barriers while snipping).
-            self.connect_to_shell()
-            self.set_keep_above()
-            self.make_centered()
-            self.make_modal(False)
-            self._pantheon_shell_attached = True
-            if self._is_primary:
-                self.focus()
-        except Exception:
-            pass
 
     def _build_toolbar(self) -> Gtk.Box:
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
@@ -750,11 +719,6 @@ class SnipOverlayWindow(*_SNIP_WINDOW_BASES):
     def _on_enter(self, _ctrl: Gtk.EventControllerMotion, x: float, y: float) -> None:
         self.mouse_pos = (x, y)
         self.hover_active = True
-        if self._pantheon_shell_attached and not self.is_active():
-            try:
-                self.focus()
-            except Exception:
-                pass
         if not self.sel:
             self.drawing_area.queue_draw()
 
@@ -1424,7 +1388,10 @@ class SnipApp(Gtk.Application):
 
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
-                GLib.unix_signal_add(GLib.PRIORITY_HIGH, sig, lambda: (self.quit_all(), False)[1])
+                if GLibUnix is not None:
+                    GLibUnix.signal_add(GLib.PRIORITY_HIGH, sig, lambda: (self.quit_all(), False)[1])
+                else:
+                    signal.signal(sig, lambda _s, _f: GLib.idle_add(self.quit_all))
             except Exception:
                 pass
 
@@ -1442,15 +1409,17 @@ class SnipApp(Gtk.Application):
         sx = img_w / total_w
         sy = img_h / total_h
 
-        # Present non-primary monitors first and primary monitor (0,0) last so primary gets initial focus
+        # Identify primary monitor (0,0) so it maps LAST and receives focus,
+        # allowing Gala's PanelWindow to natively hide both Wingpanel and Dock.
         primary_idx = 0
         for i, g in enumerate(geoms):
             if g.x == min_x and g.y == min_y:
                 primary_idx = i
                 break
-        order = [i for i in range(n) if i != primary_idx] + [primary_idx]
 
-        for i in order:
+        secondary_wins: list[SnipOverlayWindow] = []
+        primary_win: SnipOverlayWindow | None = None
+        for i in range(n):
             m = monitors.get_item(i)
             g = geoms[i]
             cx1 = max(0, min(img_w - 1, int(round((g.x - min_x) * sx))))
@@ -1460,15 +1429,33 @@ class SnipApp(Gtk.Application):
             mon_pil = self.full_img.crop((cx1, cy1, cx2, cy2))
             win = SnipOverlayWindow(self, m, mon_pil, g, is_primary=(i == primary_idx))
             self.windows_list.append(win)
+            if i == primary_idx:
+                primary_win = win
+            else:
+                secondary_wins.append(win)
+
+        def finish_present_primary() -> bool:
+            if self._quitting:
+                return False
+            if primary_win is not None:
+                primary_win.present()
+            display.sync()
+            if self.anim_guard is not None and self.anim_guard.is_suppressed:
+                self._restore_timer_id = GLib.timeout_add(180, self._restore_after_map)
+            return False
 
         def present_all() -> bool:
             if self._quitting:
                 return False
-            for w in self.windows_list:
-                w.present()
-            display.sync()
-            if self.anim_guard is not None and self.anim_guard.is_suppressed:
-                self._restore_timer_id = GLib.timeout_add(160, self._restore_after_map)
+            if secondary_wins:
+                for w in secondary_wins:
+                    w.present()
+                display.sync()
+                # Brief stagger (35ms) ensures secondary monitor commits before primary so
+                # primary (DP-1) reliably maps last and owns focus (hiding Wingpanel & Dock).
+                GLib.timeout_add(35, finish_present_primary)
+            else:
+                finish_present_primary()
             return False
 
         if self.anim_guard.can_suppress and self.anim_guard.suppress():
