@@ -1,0 +1,121 @@
+# pantheon-tools
+
+Native GTK4 utilities crafted for **elementary OS Pantheon 8 (Wayland / Gala)** on Arch Linux / CachyOS.
+
+专为 **Pantheon 8 Wayland (Gala)** 打造的原生 GTK4 桌面效率工具集，包含 Windows 11 风格 `Win+V` 剪贴板历史、Snipaste 风格多屏截图与贴图，以及消除 Gala 截屏全屏白闪的 Portal 补丁。
+
+![pantheon-clip light & dark preview](assets/pantheon-clip-preview.png)
+
+---
+
+## Included Tools / 包含组件
+
+### 1. `pantheon-clip` — Win+V Floating Clipboard Manager / 浮动剪贴板管理器
+
+- **Event-driven background daemon (`pantheon-clip-daemon`)**: Uses `XFixesSetSelectionOwnerNotify` through XWayland's native Mutter clipboard bridge — **0% idle CPU**, zero focus stealing, captures both text and images (PNG/JPEG/WebP/BMP/TIFF).
+- **Privacy-aware**: Automatically skips password-manager hints (`x-kde-passwordManagerHint`, `application/x-keepass`, `x-gnome-password`).
+- **Native GTK4 floating card (`pantheon-clip-ui`)**:
+  - Follows elementary OS 8 light/dark stylesheet (`io.elementary.stylesheet.*`) automatically.
+  - Single-instance `Super+V` toggle (press again to dismiss) + auto-dismiss on focus loss.
+  - Instant search (just start typing or `Ctrl+F`), pin/unpin items, filter pinned-only, clear unpinned history, image thumbnails, and full keyboard navigation (`↑`/`↓`, `Enter`, `Delete`, `Esc`).
+  - Atomic JSON storage in `~/.local/share/pantheon-clip/` (up to 100 entries).
+
+### 2. `pantheon-snip` & `pantheon-pin` — Snipaste-Style Screenshot & Pin-to-Screen / 截图、标注与贴图
+
+- **Multi-monitor HiDPI screenshot overlay (`pantheon-snip`)**:
+  - Captures via `org.freedesktop.portal.Screenshot` with per-monitor HiDPI scaling and 11×11 pixel magnifier + live HEX/RGB color picker (press `C` before selecting to copy HEX).
+  - **Inline vector & pixel annotations**: Rectangle (`1`), Ellipse (`2`), Arrow (`3`), Brush (`4`), Mosaic (`5`), Text (`6`), Undo (`Ctrl+Z`), stroke width & color palette.
+  - **One-click actions**: Copy to clipboard (`Enter` / double-click / `Ctrl+C`), Save to `~/Pictures/Screenshots/` (`Ctrl+S`), Pin to screen (`T`), or hand off to **Satty** for advanced editing.
+- **Frameless floating Pin-to-Screen window (`pantheon-pin`)**:
+  - Launch directly from `pantheon-snip` (`T`) or standalone from clipboard/file (`pantheon-pin [image.png]`).
+  - Drag anywhere to move, scroll wheel to zoom (`25%–400%`), `Ctrl + scroll` to adjust opacity (`25%–100%`), `1`/`0` to reset, `Ctrl+C` copy, `Ctrl+S` save, double-click or `Esc`/`Q` to close, right-click context menu.
+
+### 3. `portal-no-flash` — No-Flash Patch for `xdg-desktop-portal-pantheon` / 消除截屏全屏白闪
+
+- Upstream `elementary/portals` hardcodes `flash = true` in `src/Screenshot/Portal.vala`, causing Gala to flash bright white across all monitors on every portal screenshot.
+- [`portal-no-flash/build-no-flash-portal.sh`](portal-no-flash/build-no-flash-portal.sh) clones upstream, applies the clean 3-line `flash = false` patch, installs to `/usr/local/lib/xdg-desktop-portal-pantheon`, and configures a systemd user drop-in (`no-flash.conf`) without touching any pacman-owned files.
+- See [`portal-no-flash/README.md`](portal-no-flash/README.md) for the exact diff and revert instructions.
+
+---
+
+## Dependencies / 依赖
+
+### Arch Linux / CachyOS
+
+```bash
+sudo pacman -S --needed \
+  python-gobject gtk4 python-cairo python-xlib python-pillow \
+  wl-clipboard xclip libnotify
+
+# Optional: advanced screenshot annotation handoff from pantheon-snip
+sudo pacman -S --needed satty
+```
+
+> **Note:** On Wayland, `pantheon-clip-daemon` relies on XWayland's Mutter clipboard bridge (`python-xlib` + `xclip`), while `pantheon-clip-ui`, `pantheon-snip`, and `pantheon-pin` write natively to the Wayland clipboard via `wl-clipboard`.
+
+---
+
+## Installation / 安装
+
+```bash
+git clone https://github.com/lolo-desu/pantheon-tools.git
+cd pantheon-tools
+./install.sh
+```
+
+`install.sh` will:
+1. Install `pantheon-clip-daemon`, `pantheon-clip-ui`, `pantheon-snip`, and `pantheon-pin` to `~/.local/bin/`.
+2. Install and enable `~/.config/systemd/user/pantheon-clip.service`.
+3. Install `no-flash.conf` automatically if `/usr/local/lib/xdg-desktop-portal-pantheon` is already built.
+
+To also eliminate Gala's white screenshot flash:
+
+```bash
+./portal-no-flash/build-no-flash-portal.sh
+```
+
+---
+
+## Recommended Shortcuts / 推荐快捷键
+
+Open **System Settings → Keyboard → Custom** (**系统设置 → 键盘 → 自定义**) and bind:
+
+| Shortcut / 快捷键 | Command / 命令 | Action / 功能 |
+| :--- | :--- | :--- |
+| `Super + V` | `~/.local/bin/pantheon-clip-ui` | Toggle floating clipboard history / 呼出或关闭剪贴板 |
+| `Super + Shift + S` | `~/.local/bin/pantheon-snip` | Snipaste-style screenshot & annotate / 区域截图标注 |
+| `Super + Shift + P` | `~/.local/bin/pantheon-pin` | *(Optional)* Pin clipboard image to screen / 直接贴图剪贴板图片 |
+
+### In-App Shortcuts / 工具内快捷键
+
+- **`pantheon-clip-ui`**: `↑`/`↓` select · `Enter` copy & close · `Delete` remove · `Ctrl+F` (or type directly) search · `Esc` close
+- **`pantheon-snip`**: `C` pick pixel HEX (before selection) · `1`–`6` annotation tools · `Ctrl+Z` undo · `T` pin to screen · `Ctrl+S` save · `Enter` / double-click copy · `Esc` cancel
+- **`pantheon-pin`**: Drag move · Scroll zoom · `Ctrl+Scroll` opacity · `1`/`0` reset · `Ctrl+C` copy · `Ctrl+S` save · Double-click / `Esc` / `Q` close · Right-click menu
+
+---
+
+## Repository Layout / 目录结构
+
+```text
+pantheon-tools/
+├── assets/
+│   └── pantheon-clip-preview.png
+├── pantheon-clip/
+│   ├── pantheon-clip-daemon
+│   ├── pantheon-clip-ui
+│   └── pantheon-clip.service
+├── pantheon-snip/
+│   ├── pantheon-snip
+│   └── pantheon-pin
+├── portal-no-flash/
+│   ├── README.md
+│   ├── build-no-flash-portal.sh
+│   └── no-flash.conf
+├── install.sh
+├── LICENSE
+└── README.md
+```
+
+## License
+
+[MIT](LICENSE) © 2026 lolo-desu

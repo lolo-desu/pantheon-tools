@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""pantheon-pin: Snipaste-style frameless floating Pin-to-Screen GTK4 window for Pantheon 8 Wayland."""
+
+import argparse
+import datetime
+import io
+import os
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk
+from PIL import Image
+
+
+CSS = b"""
+window.pin-window {
+    background-color: transparent;
+    border-radius: 6px;
+}
+.pin-frame {
+    border: 1.5px solid rgba(255, 255, 255, 0.25);
+    border-radius: 6px;
+    background-color: #14161a;
+    transition: border-color 120ms ease;
+}
+.pin-frame:hover {
+    border-color: rgba(0, 168, 255, 0.85);
+}
+.pin-hud {
+    background-color: rgba(20, 22, 26, 0.84);
+    color: #f4f6fa;
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+}
+"""
+
+
+def notify(title: str, body: str) -> None:
+    try:
+        subprocess.Popen(
+            ["notify-send", "-a", "Pantheon Snip", "-i", "image-x-generic", title, body],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def copy_png_bytes(png_bytes: bytes) -> bool:
+    try:
+        proc = subprocess.Popen(
+            ["wl-copy", "-t", "image/png"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        assert proc.stdin is not None
+        proc.stdin.write(png_bytes)
+        proc.stdin.close()
+        return True
+    except Exception:
+        return False
+
+
+def load_image_bytes(path: str | None) -> bytes | None:
+    if path:
+        if not os.path.exists(path):
+            return None
+        with open(path, "rb") as f:
+            raw = f.read()
+        # Normalize to PNG bytes
+        im = Image.open(io.BytesIO(raw)).convert("RGBA")
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        return buf.getvalue()
+
+    # Fallback: read image/png from Wayland clipboard
+    try:
+        res = subprocess.run(
+            ["wl-paste", "-t", "image/png"],
+            capture_output=True,
+            timeout=2,
+            check=True,
+        )
+        if res.stdout:
+            return res.stdout
+    except Exception:
+        pass
+    return None
+
+
+class PinWindow(Gtk.ApplicationWindow):
+    def __init__(self, app: Gtk.Application, png_bytes: bytes, initial_w: int, initial_h: int):
+        super().__init__(application=app, title="Pinned Screenshot")
+        self.png_bytes = png_bytes
+        self.base_w = max(48, initial_w)
+        self.base_h = max(48, initial_h)
+        self.zoom = 1.0
+        self.opacity_val = 1.0
+        self._hud_timeout_id = 0
+
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.add_css_class("pin-window")
+
+        texture = Gdk.Texture.new_from_bytes(GLib.Bytes.new(png_bytes))
+        self.picture = Gtk.Picture.new_for_paintable(texture)
+        self.picture.set_can_shrink(True)
+        self.picture.set_content_fit(Gtk.ContentFit.FILL)
+
+        self.frame = Gtk.Box()
+        self.frame.add_css_class("pin-frame")
+        self.frame.set_overflow(Gtk.Overflow.HIDDEN)
+        self.frame.append(self.picture)
+
+        self.overlay = Gtk.Overlay()
+        self.overlay.set_child(self.frame)
+
+        self.hud = Gtk.Label()
+        self.hud.add_css_class("pin-hud")
+        self.hud.set_halign(Gtk.Align.CENTER)
+        self.hud.set_valign(Gtk.Align.END)
+        self.hud.set_margin_bottom(10)
+        self.hud.set_visible(False)
+        self.overlay.add_overlay(self.hud)
+
+        self.set_child(self.overlay)
+        self._apply_size()
+
+        # Left click: drag to move, double-click to close
+        click = Gtk.GestureClick.new()
+        click.set_button(1)
+        click.connect("pressed", self._on_left_pressed)
+        self.add_controller(click)
+
+        # Right click: context menu
+        rclick = Gtk.GestureClick.new()
+        rclick.set_button(3)
+        rclick.connect("pressed", self._on_right_pressed)
+        self.add_controller(rclick)
+
+        # Scroll: zoom (or Ctrl+Scroll for opacity)
+        scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
+        scroll.connect("scroll", self._on_scroll)
+        self.add_controller(scroll)
+
+        # Keyboard shortcuts
+        key = Gtk.EventControllerKey.new()
+        key.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(key)
+
+    def _apply_size(self) -> None:
+        w = max(48, int(round(self.base_w * self.zoom)))
+        h = max(48, int(round(self.base_h * self.zoom)))
+        self.picture.set_size_request(w, h)
+        self.set_default_size(w, h)
+        self.queue_resize()
+
+    def _show_hud(self, text: str) -> None:
+        self.hud.set_text(text)
+        self.hud.set_visible(True)
+        if self._hud_timeout_id:
+            GLib.source_remove(self._hud_timeout_id)
+        self._hud_timeout_id = GLib.timeout_add(900, self._hide_hud)
+
+    def _hide_hud(self) -> bool:
+        self.hud.set_visible(False)
+        self._hud_timeout_id = 0
+        return False
+
+    def _on_left_pressed(self, gesture: Gtk.GestureClick, n_press: int, x: float, y: float) -> None:
+        if n_press == 2:
+            self.close()
+            return
+        surface = self.get_surface()
+        if isinstance(surface, Gdk.Toplevel):
+            event = gesture.get_current_event()
+            device = gesture.get_device()
+            if event is not None and device is not None:
+                surface.begin_move(device, 1, x, y, event.get_time())
+
+    def _on_right_pressed(self, gesture: Gtk.GestureClick, n_press: int, x: float, y: float) -> None:
+        pop = Gtk.Popover()
+        pop.set_parent(self.overlay)
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
+        pop.set_pointing_to(rect)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.set_margin_top(4)
+        box.set_margin_bottom(4)
+        box.set_margin_start(4)
+        box.set_margin_end(4)
+
+        for label, cb in [
+            ("复制图片 (Ctrl+C)", self._action_copy),
+            ("保存图片 (Ctrl+S)", self._action_save),
+            ("重置缩放 (100%)", self._action_reset_zoom),
+            ("关闭贴图 (Esc)", lambda: self.close()),
+        ]:
+            btn = Gtk.Button(label=label)
+            btn.add_css_class("flat")
+            btn.connect("clicked", lambda _b, fn=cb, p=pop: (p.popdown(), fn()))
+            box.append(btn)
+
+        pop.set_child(box)
+        pop.popup()
+
+    def _on_scroll(self, controller: Gtk.EventControllerScroll, _dx: float, dy: float) -> bool:
+        state = controller.get_current_event_state()
+        if state & Gdk.ModifierType.CONTROL_MASK:
+            step = -0.08 if dy > 0 else 0.08
+            self.opacity_val = max(0.25, min(1.0, self.opacity_val + step))
+            self.set_opacity(self.opacity_val)
+            self._show_hud(f"不透明度 {int(round(self.opacity_val * 100))}%")
+        else:
+            factor = 0.92 if dy > 0 else 1.08
+            self.zoom = max(0.25, min(4.0, self.zoom * factor))
+            self._apply_size()
+            self._show_hud(f"{int(round(self.zoom * 100))}%")
+        return True
+
+    def _on_key_pressed(self, _ctrl: Gtk.EventControllerKey, keyval: int, _keycode: int, state: Gdk.ModifierType) -> bool:
+        ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        if keyval in (Gdk.KEY_Escape, Gdk.KEY_q, Gdk.KEY_Q):
+            self.close()
+            return True
+        if ctrl and keyval in (Gdk.KEY_c, Gdk.KEY_C):
+            self._action_copy()
+            return True
+        if ctrl and keyval in (Gdk.KEY_s, Gdk.KEY_S):
+            self._action_save()
+            return True
+        if keyval in (Gdk.KEY_1, Gdk.KEY_0):
+            self._action_reset_zoom()
+            return True
+        return False
+
+    def _action_copy(self) -> None:
+        if copy_png_bytes(self.png_bytes):
+            self._show_hud("已复制")
+
+    def _action_save(self) -> None:
+        out_dir = os.path.expanduser("~/Pictures/Screenshots")
+        os.makedirs(out_dir, exist_ok=True)
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_path = os.path.join(out_dir, f"Pin_{ts}.png")
+        with open(out_path, "wb") as f:
+            f.write(self.png_bytes)
+        self._show_hud("已保存")
+        notify("贴图已保存", out_path)
+
+    def _action_reset_zoom(self) -> None:
+        self.zoom = 1.0
+        self.opacity_val = 1.0
+        self.set_opacity(1.0)
+        self._apply_size()
+        self._show_hud("100%")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Snipaste-style GTK4 floating Pin-to-Screen window")
+    parser.add_argument("image", nargs="?", default=None, help="PNG/image file path (defaults to clipboard)")
+    parser.add_argument("--logical-width", type=int, default=0)
+    parser.add_argument("--logical-height", type=int, default=0)
+    parser.add_argument("--delete-on-exit", action="store_true")
+    args = parser.parse_args()
+
+    png_bytes = load_image_bytes(args.image)
+    if args.delete_on_exit and args.image and os.path.exists(args.image):
+        try:
+            os.remove(args.image)
+        except OSError:
+            pass
+
+    if not png_bytes:
+        notify("无法贴图", "剪贴板或指定文件中没有可用图片")
+        return 1
+
+    im = Image.open(io.BytesIO(png_bytes))
+    iw, ih = im.size
+    init_w = args.logical_width if args.logical_width > 0 else min(iw, 900)
+    init_h = args.logical_height if args.logical_height > 0 else min(ih, 700)
+    if args.logical_width <= 0 and iw > 0 and ih > 0:
+        # Preserve aspect ratio when clamping
+        scale = min(1.0, 900.0 / iw, 700.0 / ih)
+        init_w = max(48, int(round(iw * scale)))
+        init_h = max(48, int(round(ih * scale)))
+
+    app = Gtk.Application(
+        application_id="io.pantheon.snip.pin",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def on_activate(_app: Gtk.Application) -> None:
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        display = Gdk.Display.get_default()
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+        win = PinWindow(app, png_bytes, init_w, init_h)
+        win.present()
+
+    app.connect("activate", on_activate)
+    return app.run(None)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
