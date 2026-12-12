@@ -2,7 +2,7 @@
 
 Native GTK4 utilities crafted for **elementary OS Pantheon 8 (Wayland / Gala)** on Arch Linux / CachyOS.
 
-专为 **Pantheon 8 Wayland (Gala)** 打造的原生 GTK4 桌面效率工具集，包含 Windows 11 风格 `Win+V` 剪贴板历史、Snipaste 风格多屏截图与贴图、Wingpanel 8 原生系统托盘插件（StatusNotifierItem / AppIndicator），以及消除 Gala 截屏全屏白闪的 Portal 补丁。
+专为 **Pantheon 8 Wayland (Gala)** 打造的原生桌面效率工具集，包含 Windows 11 风格 `Win+V` 剪贴板历史、Snipaste 风格多屏截图与贴图、Wingpanel 8 原生系统托盘插件（StatusNotifierItem / AppIndicator）、纯 Wayland Gala 合成器原生 Fcitx5 候选框插件（`gala-kimpanel`），以及消除 Gala 截屏全屏白闪的 Portal 补丁。
 
 ![pantheon-clip light & dark preview](assets/pantheon-clip-preview.png)
 
@@ -36,7 +36,16 @@ Native GTK4 utilities crafted for **elementary OS Pantheon 8 (Wayland / Gala)** 
 - Built-in `org.kde.StatusNotifierWatcher` D-Bus server with `NameOwnerChanged` cleanup, full `IconName` / `IconThemePath` / ARGB32 `IconPixmap` rendering at crisp HiDPI `16px`, and native `com.canonical.dbusmenu` popovers rendered inside Wingpanel's own `IndicatorPopover` with slide submenus, toggles, and icons.
 - See [`wingpanel-tray/README.md`](wingpanel-tray/README.md) for build & install instructions.
 
-### 4. `portal-no-flash` — No-Flash Patch for `xdg-desktop-portal-pantheon` / 消除截屏全屏白闪
+### 4. `gala-kimpanel` — Pure-Wayland Gala 8.6.2 Native Fcitx5 Candidate Popup / 合成器原生输入法候选框插件
+
+![gala-kimpanel light & dark preview](assets/gala-kimpanel-preview.png)
+
+- Native **Gala 8.6.2 (Mutter 51)** compositor plugin (`/usr/local/lib/gala/plugins/libkimpanel.so`) implementing Fcitx5's `kimpanel` (`org.kde.impanel` / `org.kde.impanel2`) protocol directly inside `wm.ui_group` via `Clutter.Actor` + `Gala.Drawing.Canvas` + `PangoCairo`.
+- **Native fractional HiDPI (`1.25×` / `2×`)** with physical-pixel quantum alignment — zero XWayland bilinear blur, pixel-exact `SetRelativeSpotRectV2` / `SetSpotRect` caret tracking with multi-monitor clamping & bottom-overflow flip-above-caret.
+- **Faithful elementary OS 8 Blueberry concentric `R11 / 6px / R5` styling** with live Light/Dark auto-switching, clickable candidates / `<` `>` pager chevrons, wheel paging, and a built-in `StatusNotifierItem` + `dbusmenu` tray bridge so `wingpanel-tray` keeps the symbolic Fcitx5/Rime icon seamlessly.
+- See [`gala-kimpanel/README.md`](gala-kimpanel/README.md) for build & install instructions.
+
+### 5. `portal-no-flash` — No-Flash Patch for `xdg-desktop-portal-pantheon` / 消除截屏全屏白闪
 
 - Upstream `elementary/portals` hardcodes `flash = true` in `src/Screenshot/Portal.vala`, causing Gala to flash bright white across all monitors on every portal screenshot.
 - [`portal-no-flash/build-no-flash-portal.sh`](portal-no-flash/build-no-flash-portal.sh) clones upstream, applies the clean 3-line `flash = false` patch, installs to `/usr/local/lib/xdg-desktop-portal-pantheon`, and configures a systemd user drop-in (`no-flash.conf`) without touching any pacman-owned files.
@@ -105,7 +114,22 @@ Open **System Settings → Keyboard → Custom** (**系统设置 → 键盘 → 
 ```text
 pantheon-tools/
 ├── assets/
+│   ├── gala-kimpanel-preview.png
 │   └── pantheon-clip-preview.png
+├── gala-kimpanel/
+│   ├── assets/
+│   │   └── gala-kimpanel-preview.png
+│   ├── meson.build
+│   ├── README.md
+│   ├── src/
+│   │   ├── DBusService.vala
+│   │   ├── Main.vala
+│   │   ├── PopupActor.vala
+│   │   ├── PreviewMain.vala
+│   │   ├── Renderer.vala
+│   │   ├── Theme.vala
+│   │   └── TrayBridge.vala
+│   └── vapi/
 ├── pantheon-clip/
 │   ├── pantheon-clip-daemon
 │   ├── pantheon-clip-ui
