@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/lib/wingpanel-9/libdatetime.so
+
+[Action]
+Description = Re-applying Simplified Chinese Wingpanel datetime indicator (/usr/local/lib/wingpanel-9/libdatetime.so)...
+When = PostTransaction
+Exec = /bin/sh -c 'if [ -f /usr/local/lib/wingpanel-9/libdatetime.so ] && [ -f /usr/lib/wingpanel-9/libdatetime.so ]; then cp -f /usr/lib/wingpanel-9/libdatetime.so /usr/local/lib/wingpanel-9/libdatetime.so.orig && install -m 755 /usr/local/lib/wingpanel-9/libdatetime.so /usr/lib/wingpanel-9/libdatetime.so.zh.tmp && mv -f /usr/lib/wingpanel-9/libdatetime.so.zh.tmp /usr/lib/wingpanel-9/libdatetime.so; fi'
