@@ -2,8 +2,10 @@
 """Pantheon 8 Windows-11-Win+V-Style Floating Clipboard Popup (GTK4).
 
 Native elementary OS 8 (io.elementary.stylesheet.blueberry + IBM Plex Sans / SC)
-floating clipboard manager card with single-instance Win+V toggle, instant search,
-pinned items, image thumbnails, full keyboard navigation, and focus-loss auto-dismiss.
+floating clipboard manager card with single-instance Win+V toggle (debounced
+against dual-daemon launch and key-repeat), instant search, pinned items,
+image thumbnails, full keyboard navigation, focus-loss auto-dismiss, and
+direct auto-paste into the previously focused input field via /dev/uinput.
 """
 
 from __future__ import annotations
@@ -13,12 +15,104 @@ import datetime
 import fcntl
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
+
+# Fast-path detached /dev/uinput paste helper (runs before importing GTK4 so it
+# starts in ~15ms with zero GUI/Vulkan overhead).
+_UI_SET_EVBIT = 0x40045564
+_UI_SET_KEYBIT = 0x40045565
+_UI_DEV_SETUP = 0x405C5503
+_UI_DEV_CREATE = 0x5501
+_UI_DEV_DESTROY = 0x5502
+_EV_SYN = 0x00
+_EV_KEY = 0x01
+_SYN_REPORT = 0x00
+_KEY_LEFTCTRL = 29
+_KEY_V = 47
+_BUS_USB = 0x03
+
+
+def _emit_uinput_event(fd: int, ev_type: int, code: int, value: int) -> None:
+    now = time.time()
+    sec = int(now)
+    usec = int((now - sec) * 1_000_000)
+    os.write(fd, struct.pack("llHHi", sec, usec, ev_type, code, value))
+
+
+def _run_uinput_paste_helper(delay_sec: float = 0.15, dry_run: bool = False) -> int:
+    """Create a temporary /dev/uinput virtual keyboard and emit a crisp Ctrl+V."""
+    if not os.access("/dev/uinput", os.W_OK):
+        return 1
+
+    fd = -1
+    created = False
+    try:
+        fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        fcntl.ioctl(fd, _UI_SET_EVBIT, _EV_KEY)
+        fcntl.ioctl(fd, _UI_SET_EVBIT, _EV_SYN)
+        # Register standard keyboard keys (KEY_ESC..KEY_CAPSLOCK, includes
+        # KEY_LEFTCTRL=29 and KEY_V=47) so systemd-udevd tags ID_INPUT_KEYBOARD=1
+        # and Mutter/Gala's libinput immediately attaches the virtual keyboard.
+        for keycode in range(1, 59):
+            fcntl.ioctl(fd, _UI_SET_KEYBIT, keycode)
+
+        setup = struct.pack(
+            "HHHH80sI",
+            _BUS_USB,
+            0x1234,
+            0x5678,
+            1,
+            b"pantheon-clip-virtual-kbd",
+            0,
+        )
+        fcntl.ioctl(fd, _UI_DEV_SETUP, setup)
+        fcntl.ioctl(fd, _UI_DEV_CREATE)
+        created = True
+
+        # Wait for BOTH (1) Gala to finish unmapping the popup and returning
+        # keyboard focus to the target input box, and (2) udev/libinput to
+        # attach the new virtual keyboard device.
+        time.sleep(max(0.05, delay_sec))
+
+        if not dry_run:
+            # Press Ctrl -> Press V -> Release V -> Release Ctrl
+            _emit_uinput_event(fd, _EV_KEY, _KEY_LEFTCTRL, 1)
+            _emit_uinput_event(fd, _EV_SYN, _SYN_REPORT, 0)
+            time.sleep(0.012)
+
+            _emit_uinput_event(fd, _EV_KEY, _KEY_V, 1)
+            _emit_uinput_event(fd, _EV_SYN, _SYN_REPORT, 0)
+            time.sleep(0.018)
+
+            _emit_uinput_event(fd, _EV_KEY, _KEY_V, 0)
+            _emit_uinput_event(fd, _EV_SYN, _SYN_REPORT, 0)
+            time.sleep(0.012)
+
+            _emit_uinput_event(fd, _EV_KEY, _KEY_LEFTCTRL, 0)
+            _emit_uinput_event(fd, _EV_SYN, _SYN_REPORT, 0)
+            time.sleep(0.025)
+
+        return 0
+    except OSError:
+        return 1
+    finally:
+        if created and fd >= 0:
+            with contextlib.suppress(OSError):
+                fcntl.ioctl(fd, _UI_DEV_DESTROY)
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+if "--_paste-helper" in sys.argv:
+    _dry = "--dry-run" in sys.argv
+    sys.exit(_run_uinput_paste_helper(delay_sec=0.15, dry_run=_dry))
 
 import gi
 
@@ -34,9 +128,17 @@ DATA_DIR = Path.home() / ".local" / "share" / "pantheon-clip"
 IMAGES_DIR = DATA_DIR / "images"
 HISTORY_FILE = DATA_DIR / "history.json"
 LOCK_FILE = DATA_DIR / ".lock"
+TOGGLE_CLOSE_STAMP = DATA_DIR / ".toggle_closed_at"
 
 WINDOW_WIDTH = 360
 WINDOW_HEIGHT = 480
+
+# Debounce timings (tuned for Gala Wayland + Pantheon dual-daemon / key-repeat)
+TOGGLE_OPEN_DEBOUNCE_SEC = 0.55
+TOGGLE_CLOSE_COOLDOWN_SEC = 0.50
+TOGGLE_CLOSE_HOLD_MS = 350
+FOCUS_ARM_STABLE_MS = 600
+FOCUS_DISMISS_VERIFY_MS = 250
 
 APP_CSS = """
 window.clip-window {
@@ -357,6 +459,28 @@ def save_history(items: list[dict[str, Any]]) -> None:
                     entry.unlink(missing_ok=True)
 
 
+def write_toggle_close_stamp() -> None:
+    with contextlib.suppress(OSError):
+        ensure_dirs()
+        TOGGLE_CLOSE_STAMP.write_text(f"{time.time():.6f}\n", encoding="utf-8")
+
+
+def within_toggle_close_cooldown() -> bool:
+    try:
+        ts = float(TOGGLE_CLOSE_STAMP.read_text(encoding="utf-8").strip())
+        elapsed = time.time() - ts
+        if 0.0 <= elapsed < TOGGLE_CLOSE_COOLDOWN_SEC:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def clear_toggle_close_stamp() -> None:
+    with contextlib.suppress(OSError):
+        TOGGLE_CLOSE_STAMP.unlink(missing_ok=True)
+
+
 def detect_prefer_dark() -> bool:
     gtk_theme_env = os.environ.get("GTK_THEME", "")
     if gtk_theme_env.endswith(":dark"):
@@ -367,7 +491,7 @@ def detect_prefer_dark() -> bool:
         src = Gio.SettingsSchemaSource.get_default()
         if src and src.lookup("io.elementary.settings-daemon.prefers-color-scheme", True):
             s = Gio.Settings.new("io.elementary.settings-daemon.prefers-color-scheme")
-            if s.get_string("color-scheme") == "dark":
+            if s.get_string("color-scheme") in ("dark", "prefer-dark"):
                 return True
         if src and src.lookup("org.gnome.desktop.interface", True):
             s = Gio.Settings.new("org.gnome.desktop.interface")
@@ -376,6 +500,28 @@ def detect_prefer_dark() -> bool:
     except Exception:
         pass
     return False
+
+
+def can_auto_paste(no_paste: bool = False) -> bool:
+    if no_paste:
+        return False
+    # Never emit kernel /dev/uinput events when running inside isolated Xvnc :99
+    if os.environ.get("DISPLAY") == ":99" and not os.environ.get("WAYLAND_DISPLAY"):
+        return False
+    return os.access("/dev/uinput", os.W_OK)
+
+
+def schedule_uinput_paste() -> None:
+    """Spawn a detached stdlib-only helper to emit Ctrl+V after focus returns."""
+    with contextlib.suppress(Exception):
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--_paste-helper"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
 
 
 def format_relative_time(ts: float) -> str:
@@ -610,20 +756,33 @@ class ClipboardCardRow(Gtk.ListBoxRow):
 
 
 class ClipboardPopupWindow(Gtk.ApplicationWindow):
-    def __init__(self, app: Gtk.Application, keep_open: bool = False) -> None:
+    def __init__(
+        self,
+        app: Gtk.Application,
+        keep_open: bool = False,
+        no_paste: bool = False,
+    ) -> None:
         super().__init__(application=app, title="剪贴板")
         self.keep_open = keep_open
+        self.auto_paste_enabled = can_auto_paste(no_paste=no_paste)
         self.items: list[dict[str, Any]] = []
         self.filtered_items: list[dict[str, Any]] = []
+
+        # Focus-loss auto-dismiss state machine
+        self._ever_activated = False
+        self._activated_at = 0.0
         self._auto_dismiss_armed = False
+        self._arm_source_id: int | None = None
         self._dismiss_source_id: int | None = None
+        self._pointer_inside = False
         self._closing = False
 
         self.add_css_class("clip-window")
         self.set_default_size(WINDOW_WIDTH, WINDOW_HEIGHT)
-        self.set_size_request(340, 360)
+        self.set_size_request(WINDOW_WIDTH, WINDOW_HEIGHT)
+        self.set_modal(False)
         self.set_decorated(True)
-        self.set_resizable(True)
+        self.set_resizable(False)
 
         self._build_header()
         self._build_body()
@@ -745,7 +904,8 @@ class ClipboardPopupWindow(Gtk.ApplicationWindow):
         # Subtle keyboard hint footer
         footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         footer.add_css_class("clip-footer")
-        footer_lbl = Gtk.Label(label="↑↓ 选择  ·  Enter 复制  ·  Esc 关闭")
+        action_hint = "Enter 粘贴" if self.auto_paste_enabled else "Enter 复制"
+        footer_lbl = Gtk.Label(label=f"↑↓ 选择  ·  {action_hint}  ·  Esc 关闭")
         footer_lbl.add_css_class("clip-footer-label")
         footer_lbl.set_hexpand(True)
         footer_lbl.set_halign(Gtk.Align.CENTER)
@@ -759,30 +919,75 @@ class ClipboardPopupWindow(Gtk.ApplicationWindow):
         self.add_controller(key_ctrl)
 
     def _setup_focus_dismiss(self) -> None:
+        motion_ctrl = Gtk.EventControllerMotion()
+        motion_ctrl.connect("enter", self._on_pointer_enter)
+        motion_ctrl.connect("leave", self._on_pointer_leave)
+        self.add_controller(motion_ctrl)
+
         if self.keep_open:
             return
         self.connect("notify::is-active", self._on_active_changed)
-        GLib.timeout_add(450, self._arm_auto_dismiss)
 
-    def _arm_auto_dismiss(self) -> bool:
-        self._auto_dismiss_armed = True
-        return GLib.SOURCE_REMOVE
+    def _on_pointer_enter(self, _ctrl: Gtk.EventControllerMotion, _x: float, _y: float) -> None:
+        self._pointer_inside = True
+        if self._dismiss_source_id is not None:
+            GLib.source_remove(self._dismiss_source_id)
+            self._dismiss_source_id = None
+
+    def _on_pointer_leave(self, _ctrl: Gtk.EventControllerMotion) -> None:
+        self._pointer_inside = False
+
+    def _cancel_focus_timers(self) -> None:
+        if self._arm_source_id is not None:
+            GLib.source_remove(self._arm_source_id)
+            self._arm_source_id = None
+        if self._dismiss_source_id is not None:
+            GLib.source_remove(self._dismiss_source_id)
+            self._dismiss_source_id = None
 
     def _on_active_changed(self, _win: Gtk.Window, _pspec: Any) -> None:
-        if not self._auto_dismiss_armed or self._closing:
+        if self.keep_open or self._closing:
             return
+
         if self.is_active():
             if self._dismiss_source_id is not None:
                 GLib.source_remove(self._dismiss_source_id)
                 self._dismiss_source_id = None
+
+            if not self._ever_activated:
+                self._ever_activated = True
+                self._activated_at = time.monotonic()
+
+            if not self._auto_dismiss_armed and self._arm_source_id is None:
+                self._arm_source_id = GLib.timeout_add(
+                    FOCUS_ARM_STABLE_MS, self._arm_auto_dismiss
+                )
             return
-        # Short 120ms debounce prevents transient focus-flicker dismissal
+
+        # Lost active state: if we haven't stayed stably active for 600ms yet
+        # (e.g. Gala Super-key release bounce during initial map), cancel arming
+        # and wait until the window settles as active again.
+        if not self._auto_dismiss_armed:
+            if self._arm_source_id is not None:
+                GLib.source_remove(self._arm_source_id)
+                self._arm_source_id = None
+            return
+
+        # Armed: verify focus stays lost (and pointer isn't inside) after 250ms.
         if self._dismiss_source_id is None:
-            self._dismiss_source_id = GLib.timeout_add(120, self._check_dismiss)
+            self._dismiss_source_id = GLib.timeout_add(
+                FOCUS_DISMISS_VERIFY_MS, self._check_dismiss
+            )
+
+    def _arm_auto_dismiss(self) -> bool:
+        self._arm_source_id = None
+        if not self._closing and self.is_active():
+            self._auto_dismiss_armed = True
+        return GLib.SOURCE_REMOVE
 
     def _check_dismiss(self) -> bool:
         self._dismiss_source_id = None
-        if not self._closing and not self.is_active():
+        if not self._closing and not self.is_active() and not self._pointer_inside:
             self.close_popup()
         return GLib.SOURCE_REMOVE
 
@@ -790,6 +995,8 @@ class ClipboardPopupWindow(Gtk.ApplicationWindow):
         if self._closing:
             return
         self._closing = True
+        self._cancel_focus_timers()
+        self.set_visible(False)
         self.close()
 
     def _on_key_pressed(
@@ -868,7 +1075,9 @@ class ClipboardPopupWindow(Gtk.ApplicationWindow):
         if top < page_top + 6:
             vadj.set_value(max(0.0, top - 8))
         elif bottom > page_bottom - 6:
-            vadj.set_value(min(vadj.get_upper() - vadj.get_page_size(), bottom - vadj.get_page_size() + 8))
+            vadj.set_value(
+                min(vadj.get_upper() - vadj.get_page_size(), bottom - vadj.get_page_size() + 8)
+            )
 
     def reload_items(self) -> None:
         self.items = load_history()
@@ -939,17 +1148,26 @@ class ClipboardPopupWindow(Gtk.ApplicationWindow):
             self._select_and_copy(row.item)
 
     def _select_and_copy(self, item: dict[str, Any]) -> None:
-        copy_item_to_clipboard(item)
+        copied = copy_item_to_clipboard(item)
         # Bump selected item to top in storage while preserving its pinned flag
         item_hash = item.get("hash")
         item_type = item.get("type")
-        updated = [it for it in self.items if not (it.get("hash") == item_hash and it.get("type") == item_type)]
+        updated = [
+            it
+            for it in self.items
+            if not (it.get("hash") == item_hash and it.get("type") == item_type)
+        ]
         bumped = dict(item)
         bumped["timestamp"] = time.time()
         updated.insert(0, bumped)
         with contextlib.suppress(Exception):
             save_history(updated)
+
+        # Hide & close immediately so Gala Wayland restores focus to the
+        # previously active input field before the virtual keyboard taps Ctrl+V.
         self.close_popup()
+        if copied and self.auto_paste_enabled:
+            schedule_uinput_paste()
 
     def _on_toggle_pin(self, item: dict[str, Any]) -> None:
         cur_row = self.listbox.get_selected_row()
@@ -983,14 +1201,17 @@ class ClipboardPopupWindow(Gtk.ApplicationWindow):
 
 
 class PantheonClipApp(Gtk.Application):
-    def __init__(self, keep_open: bool = False) -> None:
+    def __init__(self, keep_open: bool = False, no_paste: bool = False) -> None:
         super().__init__(
             application_id="io.elementary.pantheon.clip",
             flags=Gio.ApplicationFlags.DEFAULT_FLAGS,
         )
         self.keep_open = keep_open
+        self.no_paste = no_paste
         self.win: ClipboardPopupWindow | None = None
         self._css_loaded = False
+        self._opened_at: float = 0.0
+        self._toggle_closing: bool = False
 
     def _load_theme_and_css(self) -> None:
         if self._css_loaded:
@@ -1020,14 +1241,44 @@ class PantheonClipApp(Gtk.Application):
                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
             )
 
+    def _finish_toggle_close_hold(self) -> bool:
+        self._toggle_closing = False
+        self.release()
+        return GLib.SOURCE_REMOVE
+
     def do_activate(self) -> None:
-        # Single-instance Win+V toggle: pressing Win+V while open closes the popup cleanly!
-        if self.win is not None and self.win.is_visible():
-            self.win.close_popup()
+        # Ignore duplicate activation while finishing a debounced toggle-close
+        if self._toggle_closing:
             return
 
+        # Single-instance Win+V toggle with 550ms debounce so dual-daemon
+        # shortcut triggers (gsd-media-keys + io.elementary.settings-daemon)
+        # or held Win+V key-repeat NEVER immediately close a freshly opened popup.
+        if self.win is not None and self.win.is_visible():
+            elapsed = time.monotonic() - self._opened_at
+            if elapsed < TOGGLE_OPEN_DEBOUNCE_SEC:
+                self.win.present()
+                return
+
+            write_toggle_close_stamp()
+            self._toggle_closing = True
+            self.hold()
+            self.win.close_popup()
+            GLib.timeout_add(TOGGLE_CLOSE_HOLD_MS, self._finish_toggle_close_hold)
+            return
+
+        # Absorb twin launch arriving right after a toggle-close exited
+        if within_toggle_close_cooldown():
+            return
+        clear_toggle_close_stamp()
+
         self._load_theme_and_css()
-        self.win = ClipboardPopupWindow(self, keep_open=self.keep_open)
+        self._opened_at = time.monotonic()
+        self.win = ClipboardPopupWindow(
+            self,
+            keep_open=self.keep_open,
+            no_paste=self.no_paste,
+        )
         self.win.connect("close-request", self._on_win_closed)
         self.win.present()
 
@@ -1038,8 +1289,9 @@ class PantheonClipApp(Gtk.Application):
 
 def main() -> int:
     keep_open = "--keep-open" in sys.argv
-    gtk_argv = [a for a in sys.argv if a != "--keep-open"]
-    app = PantheonClipApp(keep_open=keep_open)
+    no_paste = "--no-paste" in sys.argv
+    gtk_argv = [a for a in sys.argv if a not in ("--keep-open", "--no-paste")]
+    app = PantheonClipApp(keep_open=keep_open, no_paste=no_paste)
     return app.run(gtk_argv)
 
 
