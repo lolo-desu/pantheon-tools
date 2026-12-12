@@ -130,10 +130,31 @@ def detect_dark_mode(theme_override: str | None = None) -> bool:
     settings = Gtk.Settings.get_default()
     if settings is not None:
         try:
+            if settings.find_property("gtk-interface-color-scheme") is not None:
+                val = settings.get_property("gtk-interface-color-scheme")
+                if hasattr(Gtk, "InterfaceColorScheme"):
+                    return val == Gtk.InterfaceColorScheme.DARK
             return bool(settings.get_property("gtk-application-prefer-dark-theme"))
         except Exception:
             pass
     return False
+
+
+def apply_gtk_color_scheme(dark: bool) -> None:
+    gtk_settings = Gtk.Settings.get_default()
+    if gtk_settings is None:
+        return
+    try:
+        if (
+            gtk_settings.find_property("gtk-interface-color-scheme") is not None
+            and hasattr(Gtk, "InterfaceColorScheme")
+        ):
+            scheme = Gtk.InterfaceColorScheme.DARK if dark else Gtk.InterfaceColorScheme.LIGHT
+            gtk_settings.set_property("gtk-interface-color-scheme", scheme)
+        else:
+            gtk_settings.set_property("gtk-application-prefer-dark-theme", dark)
+    except Exception:
+        pass
 
 
 # Official elementary OS 8 Blueberry palette (Granite 7 / stylesheet tokens)
@@ -697,6 +718,8 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
         self.img_w, self.img_h = mon_pil.size
         self._is_primary = is_primary
         self.dark_mode = dark_mode
+        self._scrim_active = True
+        self._first_draw_cb = None
 
         self.set_decorated(False)
         self.set_default_size(mon_geom.width, mon_geom.height)
@@ -1438,6 +1461,8 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
                     "--delete-on-exit",
                 ],
                 start_new_session=True,
+                close_fds=True,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -1455,8 +1480,10 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
 
         def launch_satty() -> None:
             subprocess.Popen(
-                ["sh", "-c", f'satty -f "{tmp_path}"; rm -f "{tmp_path}"'],
+                ["sh", "-c", 'satty -f "$1"; rm -f "$1"', "_", tmp_path],
                 start_new_session=True,
+                close_fds=True,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -1587,12 +1614,19 @@ class SnipOverlayWindow(Gtk.ApplicationWindow):
     def _on_draw(self, _area: Gtk.DrawingArea, cr: cairo.Context, w: int, h: int) -> None:
         if w <= 0 or h <= 0:
             return
+        if self._first_draw_cb is not None:
+            cb = self._first_draw_cb
+            self._first_draw_cb = None
+            GLib.idle_add(cb)
         # 1. Draw frozen desktop image
         cr.save()
         cr.scale(w / self.img_w, h / self.img_h)
         cr.set_source_surface(self.mon_surf, 0, 0)
         cr.paint()
         cr.restore()
+
+        if not self._scrim_active:
+            return
 
         # 2. Dim outside selection
         if self.pulse_start_us is not None and self.pulse_rect is not None:
@@ -1737,15 +1771,12 @@ class SnipApp(Gtk.Application):
         self.anim_guard: GalaAnimationGuard | None = None
         self._restore_timer_id = 0
         self._quitting = False
+        self._held_for_quit = False
+        self._post_close_cb = None
 
     def do_activate(self) -> None:
         self.dark_mode = detect_dark_mode(self.theme_override)
-        gtk_settings = Gtk.Settings.get_default()
-        if gtk_settings is not None:
-            try:
-                gtk_settings.set_property("gtk-application-prefer-dark-theme", self.dark_mode)
-            except Exception:
-                pass
+        apply_gtk_color_scheme(self.dark_mode)
 
         provider = Gtk.CssProvider()
         provider.load_from_data(build_snip_css(self.dark_mode))
@@ -1812,34 +1843,56 @@ class SnipApp(Gtk.Application):
             else:
                 secondary_wins.append(win)
 
+        primary_presented = False
+        pending_secondary = len(secondary_wins)
+
         def finish_present_primary() -> bool:
-            if self._quitting:
+            nonlocal primary_presented
+            if primary_presented or self._quitting:
                 return False
+            primary_presented = True
+            for w in self.windows_list:
+                w._scrim_active = True
             if primary_win is not None:
                 primary_win.present()
+            for w in secondary_wins:
+                w.drawing_area.queue_draw()
             display.sync()
             if self.anim_guard is not None and self.anim_guard.is_suppressed:
                 self._restore_timer_id = GLib.timeout_add(180, self._restore_after_map)
+            return False
+
+        def on_secondary_first_draw() -> bool:
+            nonlocal pending_secondary
+            pending_secondary -= 1
+            if pending_secondary <= 0:
+                display.sync()
+                # One brief tick after secondary commits its first frame guarantees
+                # primary (DP-1) maps strictly last and owns focus (hiding Wingpanel & Dock).
+                GLib.timeout_add(12, finish_present_primary)
             return False
 
         def present_all() -> bool:
             if self._quitting:
                 return False
             if secondary_wins:
+                # Keep secondary visually identical to the frozen desktop until primary maps
+                # so both monitors dim in lockstep with zero staggered top-bar/dock flash.
                 for w in secondary_wins:
+                    w._scrim_active = False
+                    w._first_draw_cb = on_secondary_first_draw
                     w.present()
                 display.sync()
-                # Brief stagger (35ms) ensures secondary monitor commits before primary so
-                # primary (DP-1) reliably maps last and owns focus (hiding Wingpanel & Dock).
-                GLib.timeout_add(35, finish_present_primary)
+                # Safety fallback in case a secondary monitor delays its first draw callback
+                GLib.timeout_add(140, finish_present_primary)
             else:
                 finish_present_primary()
             return False
 
         if self.anim_guard.can_suppress and self.anim_guard.suppress():
-            # Give Gala's main loop a brief tick (~25ms) to process the dconf notification
-            # before mapping Frame 0 so Meta.Prefs.get_gnome_animations() is false on map().
-            GLib.timeout_add(25, present_all)
+            # Give Gala's main loop ~35ms to process the dconf notification before mapping
+            # Frame 0 so both WindowManager.map() and PanelWindow hide run in 0ms.
+            GLib.timeout_add(35, present_all)
         else:
             present_all()
 
@@ -1854,29 +1907,48 @@ class SnipApp(Gtk.Application):
             if w is not active and w.sel:
                 w.clear_selection()
 
+    def run_pending_post_close(self) -> None:
+        cb = self._post_close_cb
+        self._post_close_cb = None
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
     def quit_all(self, post_close_cb=None) -> None:
         if self._quitting:
             return
         self._quitting = True
+        self._post_close_cb = post_close_cb
         if self._restore_timer_id:
             GLib.source_remove(self._restore_timer_id)
             self._restore_timer_id = 0
+
+        # Hold Gtk.Application alive across window close so the 50ms post-close timer
+        # actually runs (otherwise closing the last ApplicationWindow immediately exits app.run()).
+        if not self._held_for_quit:
+            self.hold()
+            self._held_for_quit = True
 
         display = Gdk.Display.get_default()
 
         def finish_exit() -> bool:
             if self.anim_guard is not None:
                 self.anim_guard.restore()
-            if post_close_cb is not None:
-                try:
-                    post_close_cb()
-                except Exception:
-                    pass
+            self.run_pending_post_close()
+            if self._held_for_quit:
+                self._held_for_quit = False
+                self.release()
             self.quit()
             return False
 
         def close_windows() -> bool:
-            for w in list(self.windows_list):
+            # Close secondary monitors first and primary monitor last so primary stays focused until unmap
+            ordered = [w for w in self.windows_list if not w._is_primary] + [
+                w for w in self.windows_list if w._is_primary
+            ]
+            for w in ordered:
                 w.close()
             if display is not None:
                 display.sync()
@@ -1929,6 +2001,8 @@ def main() -> int:
             os.remove(lock_path)
         except OSError:
             pass
+        if app is not None:
+            app.run_pending_post_close()
 
 
 if __name__ == "__main__":

@@ -404,7 +404,14 @@ def main() -> int:
         gtk_settings = Gtk.Settings.get_default()
         if gtk_settings is not None:
             try:
-                gtk_settings.set_property("gtk-application-prefer-dark-theme", dark)
+                if (
+                    gtk_settings.find_property("gtk-interface-color-scheme") is not None
+                    and hasattr(Gtk, "InterfaceColorScheme")
+                ):
+                    scheme = Gtk.InterfaceColorScheme.DARK if dark else Gtk.InterfaceColorScheme.LIGHT
+                    gtk_settings.set_property("gtk-interface-color-scheme", scheme)
+                else:
+                    gtk_settings.set_property("gtk-application-prefer-dark-theme", dark)
             except Exception:
                 pass
         provider = Gtk.CssProvider()
