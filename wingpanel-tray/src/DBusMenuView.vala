@@ -717,8 +717,12 @@ namespace Tray {
                 unowned var display = Gdk.Display.get_default ();
                 if (display != null) {
                     var theme = Gtk.IconTheme.get_for_display (display);
-                    if (theme.has_icon (node.icon_name)) {
-                        return new Gtk.Image.from_icon_name (node.icon_name) {
+                    string resolved = node.icon_name;
+                    if (resolved.has_prefix ("fcitx") && !resolved.has_suffix ("-symbolic") && theme.has_icon (resolved + "-symbolic")) {
+                        resolved = resolved + "-symbolic";
+                    }
+                    if (theme.has_icon (resolved)) {
+                        return new Gtk.Image.from_icon_name (resolved) {
                             pixel_size = 16,
                             valign = Gtk.Align.CENTER
                         };

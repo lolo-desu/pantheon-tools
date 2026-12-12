@@ -766,6 +766,20 @@ namespace Tray {
                 unowned var display = Gdk.Display.get_default ();
                 if (display != null) {
                     var theme = Gtk.IconTheme.get_for_display (display);
+                    // Prefer dedicated Pantheon symbolic English keycap for Fcitx keyboard mode
+                    // without overriding generic input-keyboard-symbolic in Settings/apps.
+                    if (item_id == "Fcitx" && (name == "input-keyboard-symbolic" || name == "input-keyboard")) {
+                        if (theme.has_icon ("fcitx-kbd-symbolic")) {
+                            icon_image.set_from_icon_name ("fcitx-kbd-symbolic");
+                            return true;
+                        }
+                    }
+                    // Prefer theme-provided -symbolic variant so Wingpanel CSS recolors cleanly
+                    // on both dark/maximized panels and light translucent panels.
+                    if (!name.has_suffix ("-symbolic") && theme.has_icon (name + "-symbolic")) {
+                        icon_image.set_from_icon_name (name + "-symbolic");
+                        return true;
+                    }
                     if (theme.has_icon (name)) {
                         icon_image.set_from_icon_name (name);
                         return true;
