@@ -2,7 +2,7 @@
 
 Native GTK4 utilities crafted for **elementary OS Pantheon 8 (Wayland / Gala)** on Arch Linux / CachyOS.
 
-专为 **Pantheon 8 Wayland (Gala)** 打造的原生 GTK4 桌面效率工具集，包含 Windows 11 风格 `Win+V` 剪贴板历史、Snipaste 风格多屏截图与贴图，以及消除 Gala 截屏全屏白闪的 Portal 补丁。
+专为 **Pantheon 8 Wayland (Gala)** 打造的原生 GTK4 桌面效率工具集，包含 Windows 11 风格 `Win+V` 剪贴板历史、Snipaste 风格多屏截图与贴图、Wingpanel 8 原生系统托盘插件（StatusNotifierItem / AppIndicator），以及消除 Gala 截屏全屏白闪的 Portal 补丁。
 
 ![pantheon-clip light & dark preview](assets/pantheon-clip-preview.png)
 
@@ -30,7 +30,13 @@ Native GTK4 utilities crafted for **elementary OS Pantheon 8 (Wayland / Gala)** 
   - Launch directly from `pantheon-snip` (`T`) or standalone from clipboard/file (`pantheon-pin [image.png]`).
   - Drag anywhere to move, scroll wheel to zoom (`25%–400%`), `Ctrl + scroll` to adjust opacity (`25%–100%`), `1`/`0` to reset, `Ctrl+C` copy, `Ctrl+S` save, double-click or `Esc`/`Q` to close, right-click context menu.
 
-### 3. `portal-no-flash` — No-Flash Patch for `xdg-desktop-portal-pantheon` / 消除截屏全屏白闪
+### 3. `wingpanel-tray` — Native GTK4 System Tray Indicator for Wingpanel 8 / 顶栏系统托盘插件
+
+- Native **GTK4 / `libwingpanel-9`** plugin (`/usr/lib/wingpanel-9/libtray.so`) providing **StatusNotifierItem (SNI) & Ayatana AppIndicator** support for background apps (**Steam, QQ, WeChat, Discord, Fcitx5, Sunshine**, etc.).
+- Built-in `org.kde.StatusNotifierWatcher` D-Bus server with `NameOwnerChanged` cleanup, full `IconName` / `IconThemePath` / ARGB32 `IconPixmap` rendering at crisp HiDPI `16px`, and native `com.canonical.dbusmenu` popovers rendered inside Wingpanel's own `IndicatorPopover` with slide submenus, toggles, and icons.
+- See [`wingpanel-tray/README.md`](wingpanel-tray/README.md) for build & install instructions.
+
+### 4. `portal-no-flash` — No-Flash Patch for `xdg-desktop-portal-pantheon` / 消除截屏全屏白闪
 
 - Upstream `elementary/portals` hardcodes `flash = true` in `src/Screenshot/Portal.vala`, causing Gala to flash bright white across all monitors on every portal screenshot.
 - [`portal-no-flash/build-no-flash-portal.sh`](portal-no-flash/build-no-flash-portal.sh) clones upstream, applies the clean 3-line `flash = false` patch, installs to `/usr/local/lib/xdg-desktop-portal-pantheon`, and configures a systemd user drop-in (`no-flash.conf`) without touching any pacman-owned files.
@@ -111,6 +117,14 @@ pantheon-tools/
 │   ├── README.md
 │   ├── build-no-flash-portal.sh
 │   └── no-flash.conf
+├── wingpanel-tray/
+│   ├── meson.build
+│   ├── README.md
+│   └── src/
+│       ├── Indicator.vala
+│       ├── Watcher.vala
+│       ├── ItemIndicator.vala
+│       └── DBusMenuView.vala
 ├── install.sh
 ├── LICENSE
 └── README.md
