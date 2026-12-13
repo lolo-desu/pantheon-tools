@@ -5,10 +5,10 @@
  * Per-window lifecycle manager attaching/detaching RoundedCornersEffect cleanly.
  *
  * Design notes:
- *  - Wayland windows attach to Meta.WindowActor so subsurfaces (video/WebGL/Electron)
- *    are rounded together with the main surface.
- *  - XWayland (X11) windows attach to MetaSurfaceActorX11 (first child of MetaWindowActor)
- *    so Mutter's server-side MetaShadow stays completely intact and unshifted.
+ *  - Attaches directly to Meta.WindowActor for BOTH Wayland and XWayland windows:
+ *      * Wayland: captures main surface + all subsurfaces + CSD drop shadows in one FBO.
+ *      * XWayland: captures MetaShadow + MetaSurfaceActorX11 together so radial shadow
+ *        remapping fills the square opaque_region cutout of MetaShadow with zero bright notch.
  *  - Fullscreen, maximized, half-tiled, and minimized windows have the effect REMOVED
  *    (not merely disabled) so Mutter 51 Direct Scanout / unredirect stays active at 200Hz.
  */
@@ -24,7 +24,6 @@ namespace GalaRoundedCorners {
         private unowned WindowTracker manager;
 
         private unowned Meta.WindowActor? window_actor = null;
-        private unowned Clutter.Actor? target_actor = null;
         private RoundedCornersEffect? effect = null;
         private bool disposed = false;
 
@@ -38,13 +37,10 @@ namespace GalaRoundedCorners {
         private ulong win_unmanaging_id = 0;
         private ulong win_unmanaged_id = 0;
 
-        private ulong wa_child_added_id = 0;
+        private ulong wa_w_id = 0;
+        private ulong wa_h_id = 0;
+        private ulong wa_scale_id = 0;
         private ulong wa_destroy_id = 0;
-
-        private ulong target_w_id = 0;
-        private ulong target_h_id = 0;
-        private ulong target_scale_id = 0;
-        private ulong target_destroy_id = 0;
 
         public TrackedWindow (
             Meta.Window window,
@@ -77,11 +73,11 @@ namespace GalaRoundedCorners {
             }
             unbind_window_actor ();
             window_actor = actor;
-            wa_child_added_id = window_actor.child_added.connect (() => {
-                sync ();
-            });
+            wa_w_id = window_actor.notify["width"].connect (sync);
+            wa_h_id = window_actor.notify["height"].connect (sync);
+            wa_scale_id = window_actor.notify["resource-scale"].connect (sync);
             wa_destroy_id = window_actor.destroy.connect (() => {
-                detach_target ();
+                effect = null;
                 clear_window_actor_refs ();
             });
         }
@@ -96,7 +92,7 @@ namespace GalaRoundedCorners {
             }
 
             if (window_actor == null || window_actor.is_destroyed ()) {
-                detach_target ();
+                detach_effect_only ();
                 return;
             }
 
@@ -105,22 +101,10 @@ namespace GalaRoundedCorners {
                 return;
             }
 
-            unowned Clutter.Actor? desired_target = resolve_target_actor ();
-            if (desired_target == null) {
-                detach_effect_only ();
-                return;
-            }
-
-            if (target_actor != desired_target) {
-                detach_target ();
-                attach_target (desired_target);
-            }
-
             if (effect == null) {
-                // Clean up any leftover instance with the same name just in case
-                target_actor.remove_effect_by_name (EFFECT_NAME);
+                window_actor.remove_effect_by_name (EFFECT_NAME);
                 effect = new RoundedCornersEffect ();
-                target_actor.add_effect_with_name (EFFECT_NAME, effect);
+                window_actor.add_effect_with_name (EFFECT_NAME, effect);
             }
 
             update_uniforms ();
@@ -132,7 +116,6 @@ namespace GalaRoundedCorners {
             }
             disposed = true;
 
-            detach_target ();
             unbind_window_actor ();
 
             disconnect_if_set (window, ref win_size_id);
@@ -196,107 +179,47 @@ namespace GalaRoundedCorners {
             return true;
         }
 
-        private unowned Clutter.Actor? resolve_target_actor () {
-            if (window_actor == null || window_actor.is_destroyed ()) {
-                return null;
-            }
-            if (window.get_client_type () == Meta.WindowClientType.X11) {
-                // Target MetaSurfaceActorX11 child so Mutter's MetaShadow stays intact
-                return window_actor.get_first_child ();
-            }
-            // Target MetaWindowActorWayland so all subsurfaces are clipped together
-            return window_actor;
-        }
-
-        private void attach_target (Clutter.Actor actor) {
-            target_actor = actor;
-            target_w_id = target_actor.notify["width"].connect (sync);
-            target_h_id = target_actor.notify["height"].connect (sync);
-            target_scale_id = target_actor.notify["resource-scale"].connect (sync);
-            target_destroy_id = target_actor.destroy.connect (() => {
-                effect = null;
-                clear_target_refs ();
-            });
-        }
-
         private void detach_effect_only () {
-            if (effect != null && target_actor != null) {
-                target_actor.remove_effect (effect);
+            if (effect != null && window_actor != null && !window_actor.is_destroyed ()) {
+                window_actor.remove_effect (effect);
             }
             effect = null;
-        }
-
-        private void detach_target () {
-            if (target_actor != null) {
-                if (effect != null) {
-                    target_actor.remove_effect (effect);
-                }
-                disconnect_if_set (target_actor, ref target_w_id);
-                disconnect_if_set (target_actor, ref target_h_id);
-                disconnect_if_set (target_actor, ref target_scale_id);
-                disconnect_if_set (target_actor, ref target_destroy_id);
-            }
-            effect = null;
-            target_actor = null;
-        }
-
-        private void clear_target_refs () {
-            target_w_id = 0;
-            target_h_id = 0;
-            target_scale_id = 0;
-            target_destroy_id = 0;
-            target_actor = null;
         }
 
         private void unbind_window_actor () {
             if (window_actor != null) {
-                disconnect_if_set (window_actor, ref wa_child_added_id);
+                if (effect != null && !window_actor.is_destroyed ()) {
+                    window_actor.remove_effect (effect);
+                }
+                disconnect_if_set (window_actor, ref wa_w_id);
+                disconnect_if_set (window_actor, ref wa_h_id);
+                disconnect_if_set (window_actor, ref wa_scale_id);
                 disconnect_if_set (window_actor, ref wa_destroy_id);
             }
+            effect = null;
             window_actor = null;
         }
 
         private void clear_window_actor_refs () {
-            wa_child_added_id = 0;
+            wa_w_id = 0;
+            wa_h_id = 0;
+            wa_scale_id = 0;
             wa_destroy_id = 0;
             window_actor = null;
         }
 
         private void update_uniforms () {
-            if (effect == null || target_actor == null || window_actor == null) {
+            if (effect == null || window_actor == null || window_actor.is_destroyed ()) {
                 return;
             }
 
             Mtk.Rectangle frame = window.get_frame_rect ();
             Mtk.Rectangle buf = window.get_buffer_rect ();
 
-            float off_x = 0.0f;
-            float off_y = 0.0f;
-            if (target_actor != window_actor) {
-                target_actor.get_position (out off_x, out off_y);
-            }
+            float frame_off_x = (float) (frame.x - buf.x);
+            float frame_off_y = (float) (frame.y - buf.y);
 
-            float left = (float) (frame.x - buf.x) - off_x;
-            float top = (float) (frame.y - buf.y) - off_y;
-            float right = left + (float) frame.width;
-            float bottom = top + (float) frame.height;
-
-            float actor_w = (float) buf.width;
-            float actor_h = (float) buf.height;
-            if (actor_w <= 1.0f || actor_h <= 1.0f) {
-                Clutter.ActorBox alloc = target_actor.get_allocation_box ();
-                actor_w = alloc.get_width ();
-                actor_h = alloc.get_height ();
-            }
-
-            bool has_csd_margin = config.keep_csd_shadows && (
-                (left > 1.0f) ||
-                (top > 1.0f) ||
-                (right < actor_w - 1.0f) ||
-                (bottom < actor_h - 1.0f)
-            );
-
-            float scale = target_actor.get_resource_scale ();
+            float scale = window_actor.get_resource_scale ();
             if (scale <= 0.25f) {
                 int mon = window.get_monitor ();
                 if (mon >= 0) {
@@ -309,16 +232,16 @@ namespace GalaRoundedCorners {
 
             float border_rgb = manager.dark_mode ? 1.0f : 0.0f;
 
-            effect.update_params (
-                left,
-                top,
-                right,
-                bottom,
-                actor_w,
-                actor_h,
+            effect.update_window_geometry (
+                frame_off_x,
+                frame_off_y,
+                (float) frame.width,
+                (float) frame.height,
+                (float) buf.width,
+                (float) buf.height,
                 config.radius,
                 scale,
-                has_csd_margin,
+                config.keep_csd_shadows,
                 config.border_alpha,
                 border_rgb,
                 border_rgb,

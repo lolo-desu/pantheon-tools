@@ -50,7 +50,7 @@ Native GTK4 utilities crafted for **elementary OS Pantheon 8 (Wayland / Gala)** 
 ![gala-rounded-corners GPU verification preview](assets/gala-rounded-corners-preview.png)
 
 - Native **Gala 8.6.2 (Mutter 51)** GPU fragment shader plugin (`/usr/local/lib/gala/plugins/librounded-corners.so`) using `Clutter.ShaderEffect` (`Cogl.SnippetHook.FRAGMENT`) to enforce **identical anti-aliased 4-corner rounding** (`8.0` logical px default) across GTK3/GTK4, Electron, Firefox, Qt, Steam, QQ, WeChat, Discord, and XWayland apps — fixing "上圆下方" and mismatched window corners.
-- **Preserves CSD & Mutter drop shadows** (`frame_rect` vs `buffer_rect` aware on Wayland; targets `MetaSurfaceActorX11` on XWayland so `MetaShadow` stays untouched), with exact per-`StageView` fractional-HiDPI anti-aliasing and zero premultiplied-alpha dark fringing.
+- **Radial live shadow remapping (zero bright triangular notch)**: Attaches directly to `Meta.WindowActor` (tracking live `Clutter.PaintVolume` margins for both Wayland CSD shadows and XWayland `MetaShadow`), sampling each window's own straight-edge drop shadow via `cogl_sampler0` with `C¹` `dir.y²` angular blending so rounded corners sit seamlessly over continuous curved shadows with zero premultiplied-alpha dark fringing and exact per-`StageView` fractional-HiDPI AA.
 - **Direct Scanout safe**: Automatically detaches (`remove_effect`) for fullscreen games/video (200Hz unredirect intact), maximized, half-tiled, and minimized windows. Live hot-reload via `~/.config/gala-rounded-corners.conf`.
 - See [`gala-rounded-corners/README.md`](gala-rounded-corners/README.md) for build & configuration details.
 
