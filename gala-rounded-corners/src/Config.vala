@@ -7,21 +7,23 @@
  *
  * Example:
  *   enabled=true
- *   radius=8
+ *   radius=10
  *   keep_csd_shadows=true
  *   border_alpha=0.0
+ *   debug=false
  *   exclude=com.example.App,another-wm-class
  */
 
 namespace GalaRoundedCorners {
 
     public class Config : GLib.Object {
-        public const float DEFAULT_RADIUS = 8.0f;
+        public const float DEFAULT_RADIUS = 10.0f;
 
         public bool enabled { get; private set; default = true; }
         public float radius { get; private set; default = DEFAULT_RADIUS; }
         public bool keep_csd_shadows { get; private set; default = true; }
         public float border_alpha { get; private set; default = 0.0f; }
+        public bool debug_logging { get; private set; default = false; }
 
         public signal void changed ();
 
@@ -81,6 +83,7 @@ namespace GalaRoundedCorners {
             radius = DEFAULT_RADIUS;
             keep_csd_shadows = true;
             border_alpha = 0.0f;
+            debug_logging = false;
             excluded_classes.remove_all ();
             foreach (unowned string name in BUILTIN_EXCLUDES) {
                 excluded_classes.add (name);
@@ -128,6 +131,9 @@ namespace GalaRoundedCorners {
                             if (ba >= 0.0 && ba <= 1.0) {
                                 border_alpha = (float) ba;
                             }
+                            break;
+                        case "debug":
+                            debug_logging = parse_bool (val, false);
                             break;
                         case "exclude":
                             foreach (string item in val.split (",")) {

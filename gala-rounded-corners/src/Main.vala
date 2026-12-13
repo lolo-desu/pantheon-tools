@@ -27,10 +27,11 @@ namespace GalaRoundedCorners {
                 }
             });
 
-            message ("gala-rounded-corners: initialized (radius=%.1fpx, keep_csd_shadows=%s, border_alpha=%.2f)",
+            message ("gala-rounded-corners: initialized (radius=%.1fpx, keep_csd_shadows=%s, border_alpha=%.2f, debug=%s)",
                 config.radius,
                 config.keep_csd_shadows ? "true" : "false",
-                config.border_alpha);
+                config.border_alpha,
+                config.debug_logging ? "true" : "false");
         }
 
         public override void destroy () {

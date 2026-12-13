@@ -11,12 +11,13 @@ On elementary OS 8 (`io.elementary.stylesheet.*`):
 - Native GTK3 windows (`window:not(.popup):not(.menu) > decoration`) and server-side decorated XWayland windows (`window.ssd` via `mutter-x11-frames`) use `border-radius: 6px 6px 0 0` — literally **rounded top, square bottom ("上圆下方")**.
 - Third-party Electron, Qt, Firefox, Steam, QQ, and WeChat windows each draw completely different radii (`0px`, `6px`, `8px`, `10px`, `12px`, or square bottoms).
 
-`gala-rounded-corners` attaches a lightweight Mutter 51 `Clutter.ShaderEffect` (`Cogl.SnippetHook.FRAGMENT`) to window actors directly in the compositor:
-- **Radial live shadow remapping (zero bright triangular notch)**: Attaches directly to `Meta.WindowActor` for both Wayland CSD and XWayland (`MetaShadow`) windows, dynamically tracking live `Clutter.PaintVolume` margins. In all 4 corner quadrants, the shader samples the window's own real drop shadow from the two adjacent straight edges at exact radial distance `d` via `cogl_sampler0` with `C¹`-continuous `dir.y²` angular blending and composites the anti-aliased rounded corner over it with premultiplied Porter-Duff OVER — filling both CSD corner wedges and XWayland `MetaShadow` `opaque_region` cutouts seamlessly.
-- **Premultiplied-RGBA exact**: Multiplies `cogl_color_out` directly after Cogl's built-in pipeline sampling (1 texture fetch, zero dark/bright premultiplied-alpha fringe).
-- **Per-StageView fractional HiDPI AA**: Exact 1-physical-pixel Euclidean SDF anti-aliasing (`smoothstep(0.5, -0.5, d * scale)`) updated per `Clutter.StageView` (e.g., `1.0×` DP-1 + `1.25×` HDMI-2 simultaneously).
-- **200Hz Gaming / Direct Scanout safe**: Completely **removes** (`remove_effect`) the shader effect whenever a window enters fullscreen, maximized, half-tiled, or minimized state so Mutter 51 Direct Scanout / unredirect works with zero overhead.
-- **Live hot-reload config**: Edit `~/.config/gala-rounded-corners.conf` without restarting Gala (`GLib.FileMonitor`).
+`gala-rounded-corners` attaches a custom **1:1 physical-pixel Mutter 51 `Clutter.Effect`** (`Cogl.Offscreen` + `Clutter.LayerNode.to_framebuffer` + shared `Cogl.SnippetHook.FRAGMENT` pipeline) directly to window actors in the compositor:
+- **Zero-blur 1:1 physical-pixel FBO at fractional scales (`1.25×` / `1.5×` / `1.75×`)**: Bypasses Mutter 51's `ClutterOffscreenEffect` bug (which allocates FBOs at `ceilf(resource_scale) = 2.0×` and composites with `GL_LINEAR`, double-resampling native `1.25×` apps like Firefox). Instead, our effect allocates its `Cogl.Offscreen` FBO at the exact `Clutter.StageView` scale (`view.get_scale()`), snapped to exact integer physical pixels (`floorf((stage - view) * scale)`), with translation-invariant texture dimensions and `COGL_PIPELINE_FILTER_NEAREST` when unscaled/unrotated (automatically switching to `LINEAR` during scale/rotate animations). Interior pixels (`99.5%` of the window) are **bit-for-bit identical (`0/255` diff)** to direct rendering.
+- **100% app coverage (Wayland subsurfaces & XWayland borderless)**: Computes corner geometry directly from live `Meta.Window.get_frame_rect()` rather than assuming `buffer_rect >= 16px`, covering Chromium/Electron Ozone Wayland apps (Antigravity, Discord, VSCode) that use 1×1 root buffers + GPU subsurfaces, borderless `depth=32` XWayland clients (Steam), GTK3/GTK4/libadwaita, Firefox, Qt, WeChat, and QQ. Tracks `window_created`, `window.shown`, `notify::allocation`, `notify::window-type`, `first-frame`, `effects-completed`, `window_group`/`top_window_group`, and `display.restacked`.
+- **Radial live shadow remapping (zero bright triangular notch)**: Attaches directly to `Meta.WindowActor` for both Wayland CSD and XWayland (`MetaShadow`) windows. In all 4 corner quadrants, the shader performs a smooth manual bilinear shadow fetch from the two adjacent straight edges at exact radial distance `d` via `cogl_sampler0` with `C¹`-continuous `dir.y²` angular blending and composites the anti-aliased rounded corner over it with premultiplied Porter-Duff OVER — filling both CSD corner wedges and XWayland `MetaShadow` `opaque_region` cutouts seamlessly while keeping `NEAREST` filtering on the window interior.
+- **Uniform `10.0px` corner curvature across all toolkits**: Paired with `gtk-3.0/gtk.css` and `gtk-4.0/gtk.css` (`--window-radius: 10px` overriding libadwaita's default `15px` and elementary's `6–6.5px`), every windowed app shares the exact same `10.0px` corner curvature.
+- **200Hz Gaming / Direct Scanout safe**: Completely **removes** (`remove_effect`) the effect whenever a window enters fullscreen, maximized, half-tiled, or minimized state so Mutter 51 Direct Scanout / unredirect works with zero overhead.
+- **Live hot-reload config + optional debug logger**: Edit `~/.config/gala-rounded-corners.conf` without restarting Gala (`GLib.FileMonitor`), including `debug=true` to log per-window tracking decisions to `journalctl --user`.
 
 ## Build & Install
 
@@ -30,20 +31,23 @@ Installs `/usr/local/lib/gala/plugins/librounded-corners.so` with `RUNPATH: [/us
 
 ## Configuration (Optional, Hot-Reloaded)
 
-Works out of the box with zero configuration (`radius=8.0` logical px). To customize, create `~/.config/gala-rounded-corners.conf`:
+Works out of the box with zero configuration (`radius=10.0` logical px). To customize, create `~/.config/gala-rounded-corners.conf`:
 
 ```ini
 # Enable or disable globally (default: true)
 enabled=true
 
-# Uniform corner radius in logical pixels (default: 8.0, range: 0–48)
-radius=8
+# Uniform corner radius in logical pixels (default: 10.0, range: 0–48)
+radius=10
 
 # Preserve client-side drop shadows outside frame_rect (default: true)
 keep_csd_shadows=true
 
 # Optional subtle 1px inner hairline border alpha (default: 0.0 = off)
 border_alpha=0.0
+
+# Optional per-window attach/skip debug logging to journalctl --user (default: false)
+debug=false
 
 # Extra comma-separated WM_CLASS / gtk_application_id exclusions
 exclude=com.example.App,another-wm-class

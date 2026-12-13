@@ -5,10 +5,14 @@
  * Per-window lifecycle manager attaching/detaching RoundedCornersEffect cleanly.
  *
  * Design notes:
- *  - Attaches directly to Meta.WindowActor for BOTH Wayland and XWayland windows:
- *      * Wayland: captures main surface + all subsurfaces + CSD drop shadows in one FBO.
- *      * XWayland: captures MetaShadow + MetaSurfaceActorX11 together so radial shadow
- *        remapping fills the square opaque_region cutout of MetaShadow with zero bright notch.
+ *  - Covers ALL normal, dialog, modal-dialog, and utility windows across Wayland and
+ *    XWayland (GTK4, GTK3, libadwaita, Firefox, Electron/Antigravity/Discord/QQ with
+ *    Wayland subsurfaces, Steam borderless depth=32 XWayland, Qt, WeChat, SSD X11).
+ *  - Does NOT reject Wayland subsurface apps whose root buffer_rect is < 16px (e.g.
+ *    Chromium/Electron Ozone Wayland) — relies on frame_rect instead.
+ *  - Tracks window_created, window.shown, notify::allocation, notify::window-type,
+ *    first-frame, effects-completed, compositor window_group/top_window_group, and
+ *    display.restacked so no late-created or remapped MetaWindowActor is ever missed.
  *  - Fullscreen, maximized, half-tiled, and minimized windows have the effect REMOVED
  *    (not merely disabled) so Mutter 51 Direct Scanout / unredirect stays active at 200Hz.
  */
@@ -26,20 +30,27 @@ namespace GalaRoundedCorners {
         private unowned Meta.WindowActor? window_actor = null;
         private RoundedCornersEffect? effect = null;
         private bool disposed = false;
+        private string last_debug_state = "";
 
         private ulong win_size_id = 0;
         private ulong win_pos_id = 0;
+        private ulong win_shown_id = 0;
         private ulong win_max_h_id = 0;
         private ulong win_max_v_id = 0;
         private ulong win_fs_id = 0;
         private ulong win_min_id = 0;
         private ulong win_wmclass_id = 0;
+        private ulong win_type_id = 0;
+        private ulong win_appid_id = 0;
+        private ulong win_focus_id = 0;
         private ulong win_unmanaging_id = 0;
         private ulong win_unmanaged_id = 0;
 
-        private ulong wa_w_id = 0;
-        private ulong wa_h_id = 0;
+        private ulong wa_alloc_id = 0;
+        private ulong wa_vis_id = 0;
         private ulong wa_scale_id = 0;
+        private ulong wa_first_frame_id = 0;
+        private ulong wa_effects_done_id = 0;
         private ulong wa_destroy_id = 0;
 
         public TrackedWindow (
@@ -55,11 +66,15 @@ namespace GalaRoundedCorners {
 
             win_size_id = window.size_changed.connect (sync);
             win_pos_id = window.position_changed.connect (sync);
+            win_shown_id = window.shown.connect (sync);
             win_max_h_id = window.notify["maximized-horizontally"].connect (sync);
             win_max_v_id = window.notify["maximized-vertically"].connect (sync);
             win_fs_id = window.notify["fullscreen"].connect (sync);
             win_min_id = window.notify["minimized"].connect (sync);
             win_wmclass_id = window.notify["wm-class"].connect (sync);
+            win_type_id = window.notify["window-type"].connect (sync);
+            win_appid_id = window.notify["gtk-application-id"].connect (sync);
+            win_focus_id = window.notify["appears-focused"].connect (on_focus_changed);
             win_unmanaging_id = window.unmanaging.connect (on_window_closing);
             win_unmanaged_id = window.unmanaged.connect (on_window_closing);
 
@@ -73,11 +88,16 @@ namespace GalaRoundedCorners {
             }
             unbind_window_actor ();
             window_actor = actor;
-            wa_w_id = window_actor.notify["width"].connect (sync);
-            wa_h_id = window_actor.notify["height"].connect (sync);
+            wa_alloc_id = window_actor.notify["allocation"].connect (sync);
+            wa_vis_id = window_actor.notify["visible"].connect (sync);
             wa_scale_id = window_actor.notify["resource-scale"].connect (sync);
+            wa_first_frame_id = window_actor.first_frame.connect (sync);
+            wa_effects_done_id = window_actor.effects_completed.connect (sync);
             wa_destroy_id = window_actor.destroy.connect (() => {
-                effect = null;
+                if (effect != null) {
+                    effect.set_meta_window (null);
+                    effect = null;
+                }
                 clear_window_actor_refs ();
             });
         }
@@ -87,27 +107,34 @@ namespace GalaRoundedCorners {
                 return;
             }
 
-            if (window_actor == null) {
-                bind_window_actor (window.get_compositor_private () as Meta.WindowActor);
+            if (window_actor == null || window_actor.is_destroyed ()) {
+                unowned var live_actor = window.get_compositor_private () as Meta.WindowActor;
+                if (live_actor != null && !live_actor.is_destroyed ()) {
+                    bind_window_actor (live_actor);
+                }
             }
 
             if (window_actor == null || window_actor.is_destroyed ()) {
                 detach_effect_only ();
+                log_debug_state (false, "no-actor");
                 return;
             }
 
-            if (!should_round ()) {
+            string reason;
+            if (!should_round (out reason)) {
                 detach_effect_only ();
+                log_debug_state (false, reason);
                 return;
             }
 
-            if (effect == null) {
+            if (effect == null || window_actor.get_effect (EFFECT_NAME) != effect) {
                 window_actor.remove_effect_by_name (EFFECT_NAME);
-                effect = new RoundedCornersEffect ();
+                effect = new RoundedCornersEffect (window);
                 window_actor.add_effect_with_name (EFFECT_NAME, effect);
             }
 
-            update_uniforms ();
+            update_style ();
+            log_debug_state (true, "attached");
         }
 
         public void dispose_tracking () {
@@ -120,25 +147,37 @@ namespace GalaRoundedCorners {
 
             disconnect_if_set (window, ref win_size_id);
             disconnect_if_set (window, ref win_pos_id);
+            disconnect_if_set (window, ref win_shown_id);
             disconnect_if_set (window, ref win_max_h_id);
             disconnect_if_set (window, ref win_max_v_id);
             disconnect_if_set (window, ref win_fs_id);
             disconnect_if_set (window, ref win_min_id);
             disconnect_if_set (window, ref win_wmclass_id);
+            disconnect_if_set (window, ref win_type_id);
+            disconnect_if_set (window, ref win_appid_id);
+            disconnect_if_set (window, ref win_focus_id);
             disconnect_if_set (window, ref win_unmanaging_id);
             disconnect_if_set (window, ref win_unmanaged_id);
+        }
+
+        private void on_focus_changed () {
+            if (!disposed && effect != null) {
+                effect.queue_repaint ();
+            }
         }
 
         private void on_window_closing () {
             manager.untrack_window (window);
         }
 
-        private bool should_round () {
+        private bool should_round (out string reason) {
             if (!config.enabled || config.radius <= 0.5f) {
+                reason = "disabled";
                 return false;
             }
 
             if (window.is_override_redirect ()) {
+                reason = "override-redirect";
                 return false;
             }
 
@@ -149,17 +188,28 @@ namespace GalaRoundedCorners {
                 case Meta.WindowType.UTILITY:
                     break;
                 default:
+                    reason = "type=%d".printf ((int) window.get_window_type ());
                     return false;
             }
 
-            // Critical: completely remove effect for fullscreen (preserves 200Hz Direct Scanout),
+            // Completely remove effect for fullscreen (preserves 200Hz Direct Scanout),
             // maximized, half-tiled, and minimized windows.
-            if (window.is_fullscreen () ||
-                window.is_maximized () ||
+            if (window.is_fullscreen ()) {
+                reason = "fullscreen";
+                return false;
+            }
+            if (window.is_maximized () ||
                 window.maximized_horizontally ||
-                window.maximized_vertically ||
-                window.get_tile_match () != null ||
-                window.minimized) {
+                window.maximized_vertically) {
+                reason = "maximized";
+                return false;
+            }
+            if (window.get_tile_match () != null) {
+                reason = "tiled";
+                return false;
+            }
+            if (window.minimized) {
+                reason = "minimized";
                 return false;
             }
 
@@ -167,33 +217,76 @@ namespace GalaRoundedCorners {
                     window.get_wm_class (),
                     window.get_wm_class_instance (),
                     window.get_gtk_application_id ())) {
+                reason = "excluded";
                 return false;
             }
 
+            // Check ONLY frame_rect (never reject on buffer_rect < 16, because Electron/Chromium
+            // Ozone Wayland apps like Antigravity may use a 1x1 root wl_surface + GPU subsurfaces).
             Mtk.Rectangle frame = window.get_frame_rect ();
-            Mtk.Rectangle buf = window.get_buffer_rect ();
-            if (frame.width < 16 || frame.height < 16 || buf.width < 16 || buf.height < 16) {
+            if (frame.width < 16 || frame.height < 16) {
+                reason = "frame-small(%dx%d)".printf (frame.width, frame.height);
                 return false;
             }
 
+            reason = "ok";
             return true;
         }
 
+        private void log_debug_state (bool attached, string reason) {
+            if (!config.debug_logging) {
+                return;
+            }
+            Mtk.Rectangle frame = window.get_frame_rect ();
+            Mtk.Rectangle buf = window.get_buffer_rect ();
+            string wmc = window.get_wm_class () ?? "(null)";
+            string appid = window.get_gtk_application_id () ?? "(null)";
+            string state = "%s|%s|%s|%d,%d,%dx%d|%dx%d".printf (
+                attached ? "ON" : "OFF",
+                reason,
+                wmc,
+                frame.x, frame.y, frame.width, frame.height,
+                buf.width, buf.height
+            );
+            if (state != last_debug_state) {
+                last_debug_state = state;
+                message (
+                    "gala-rounded-corners[debug]: %s (%s) wm_class=%s app_id=%s type=%d client=%d frame=%d,%d %dx%d buf=%d,%d %dx%d",
+                    attached ? "ATTACHED" : "SKIPPED",
+                    reason,
+                    wmc,
+                    appid,
+                    (int) window.get_window_type (),
+                    (int) window.get_client_type (),
+                    frame.x, frame.y, frame.width, frame.height,
+                    buf.x, buf.y, buf.width, buf.height
+                );
+            }
+        }
+
         private void detach_effect_only () {
-            if (effect != null && window_actor != null && !window_actor.is_destroyed ()) {
-                window_actor.remove_effect (effect);
+            if (effect != null) {
+                effect.set_meta_window (null);
+                if (window_actor != null && !window_actor.is_destroyed ()) {
+                    window_actor.remove_effect (effect);
+                }
             }
             effect = null;
         }
 
         private void unbind_window_actor () {
             if (window_actor != null) {
-                if (effect != null && !window_actor.is_destroyed ()) {
-                    window_actor.remove_effect (effect);
+                if (effect != null) {
+                    effect.set_meta_window (null);
+                    if (!window_actor.is_destroyed ()) {
+                        window_actor.remove_effect (effect);
+                    }
                 }
-                disconnect_if_set (window_actor, ref wa_w_id);
-                disconnect_if_set (window_actor, ref wa_h_id);
+                disconnect_if_set (window_actor, ref wa_alloc_id);
+                disconnect_if_set (window_actor, ref wa_vis_id);
                 disconnect_if_set (window_actor, ref wa_scale_id);
+                disconnect_if_set (window_actor, ref wa_first_frame_id);
+                disconnect_if_set (window_actor, ref wa_effects_done_id);
                 disconnect_if_set (window_actor, ref wa_destroy_id);
             }
             effect = null;
@@ -201,30 +294,27 @@ namespace GalaRoundedCorners {
         }
 
         private void clear_window_actor_refs () {
-            wa_w_id = 0;
-            wa_h_id = 0;
+            wa_alloc_id = 0;
+            wa_vis_id = 0;
             wa_scale_id = 0;
+            wa_first_frame_id = 0;
+            wa_effects_done_id = 0;
             wa_destroy_id = 0;
             window_actor = null;
         }
 
-        private void update_uniforms () {
+        private void update_style () {
             if (effect == null || window_actor == null || window_actor.is_destroyed ()) {
                 return;
             }
 
-            Mtk.Rectangle frame = window.get_frame_rect ();
-            Mtk.Rectangle buf = window.get_buffer_rect ();
-
-            float frame_off_x = (float) (frame.x - buf.x);
-            float frame_off_y = (float) (frame.y - buf.y);
-
-            float scale = window_actor.get_resource_scale ();
+            float scale = 1.0f;
+            int mon = window.get_monitor ();
+            if (mon >= 0) {
+                scale = display.get_monitor_scale (mon);
+            }
             if (scale <= 0.25f) {
-                int mon = window.get_monitor ();
-                if (mon >= 0) {
-                    scale = display.get_monitor_scale (mon);
-                }
+                scale = window_actor.get_resource_scale ();
             }
             if (scale <= 0.25f) {
                 scale = 1.0f;
@@ -232,13 +322,7 @@ namespace GalaRoundedCorners {
 
             float border_rgb = manager.dark_mode ? 1.0f : 0.0f;
 
-            effect.update_window_geometry (
-                frame_off_x,
-                frame_off_y,
-                (float) frame.width,
-                (float) frame.height,
-                (float) buf.width,
-                (float) buf.height,
+            effect.update_style (
                 config.radius,
                 scale,
                 config.keep_csd_shadows,
@@ -247,6 +331,7 @@ namespace GalaRoundedCorners {
                 border_rgb,
                 border_rgb
             );
+            effect.queue_repaint ();
         }
 
         private static void disconnect_if_set (GLib.Object? obj, ref ulong id) {
@@ -269,8 +354,14 @@ namespace GalaRoundedCorners {
 
         private ulong window_created_id = 0;
         private ulong window_monitor_id = 0;
+        private ulong restacked_id = 0;
         private ulong window_group_added_id = 0;
+        private ulong comp_wg_added_id = 0;
+        private ulong comp_top_wg_added_id = 0;
         private ulong config_changed_id = 0;
+
+        private unowned Clutter.Actor? comp_wg = null;
+        private unowned Clutter.Actor? comp_top_wg = null;
 
         public WindowTracker (Gala.WindowManager wm, Config config) {
             this.wm = wm;
@@ -281,15 +372,24 @@ namespace GalaRoundedCorners {
             config_changed_id = config.changed.connect (sync_all);
             window_created_id = display.window_created.connect (on_window_created);
             window_monitor_id = display.window_entered_monitor.connect (on_window_entered_monitor);
+            restacked_id = display.restacked.connect (scan_all_window_actors);
             window_group_added_id = wm.window_group.child_added.connect (on_window_group_child_added);
 
-            // Attach to every existing window actor already managed by Gala
-            foreach (unowned Meta.WindowActor actor in display.get_compositor ().get_window_actors ()) {
-                track_window_actor (actor);
+            unowned Meta.Compositor compositor = display.get_compositor ();
+            comp_wg = compositor.get_window_group ();
+            if (comp_wg != null && comp_wg != wm.window_group) {
+                comp_wg_added_id = comp_wg.child_added.connect (on_window_group_child_added);
             }
+            comp_top_wg = compositor.get_top_window_group ();
+            if (comp_top_wg != null && comp_top_wg != wm.window_group && comp_top_wg != comp_wg) {
+                comp_top_wg_added_id = comp_top_wg.child_added.connect (on_window_group_child_added);
+            }
+
+            scan_all_window_actors ();
         }
 
         public void sync_all () {
+            scan_all_window_actors ();
             tracked.foreach ((w, tw) => {
                 tw.sync ();
             });
@@ -314,10 +414,27 @@ namespace GalaRoundedCorners {
             }
             window_monitor_id = 0;
 
+            if (restacked_id != 0 && SignalHandler.is_connected (display, restacked_id)) {
+                display.disconnect (restacked_id);
+            }
+            restacked_id = 0;
+
             if (window_group_added_id != 0 && SignalHandler.is_connected (wm.window_group, window_group_added_id)) {
                 wm.window_group.disconnect (window_group_added_id);
             }
             window_group_added_id = 0;
+
+            if (comp_wg != null && comp_wg_added_id != 0 && SignalHandler.is_connected (comp_wg, comp_wg_added_id)) {
+                comp_wg.disconnect (comp_wg_added_id);
+            }
+            comp_wg_added_id = 0;
+            comp_wg = null;
+
+            if (comp_top_wg != null && comp_top_wg_added_id != 0 && SignalHandler.is_connected (comp_top_wg, comp_top_wg_added_id)) {
+                comp_top_wg.disconnect (comp_top_wg_added_id);
+            }
+            comp_top_wg_added_id = 0;
+            comp_top_wg = null;
 
             if (config_changed_id != 0 && SignalHandler.is_connected (config, config_changed_id)) {
                 config.disconnect (config_changed_id);
@@ -328,6 +445,12 @@ namespace GalaRoundedCorners {
                 tw.dispose_tracking ();
             });
             tracked.remove_all ();
+        }
+
+        private void scan_all_window_actors () {
+            foreach (unowned Meta.WindowActor actor in display.get_compositor ().get_window_actors ()) {
+                track_window_actor (actor);
+            }
         }
 
         private void on_window_created (Meta.Window window) {
