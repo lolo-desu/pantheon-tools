@@ -192,25 +192,35 @@ namespace GalaRoundedCorners {
                     return false;
             }
 
-            // Completely remove effect for fullscreen (preserves 200Hz Direct Scanout),
-            // maximized, half-tiled, and minimized windows.
-            if (window.is_fullscreen ()) {
-                reason = "fullscreen";
-                return false;
-            }
-            if (window.is_maximized () ||
+            // On the normal desktop, completely remove the effect for fullscreen (preserves
+            // 200Hz Direct Scanout), maximized, half-tiled, and minimized windows.
+            // During Multitasking View / Window Overview, round them so overview cards share
+            // smooth uniform corners with floating windows (and Gala's WindowClone ShadowEffect).
+            bool in_overview = config.round_in_overview && manager.overview_active;
+            bool is_fullscreen = window.is_fullscreen ();
+            bool is_maximized = window.is_maximized () ||
                 window.maximized_horizontally ||
-                window.maximized_vertically) {
-                reason = "maximized";
-                return false;
-            }
-            if (window.get_tile_match () != null) {
-                reason = "tiled";
-                return false;
-            }
-            if (window.minimized) {
-                reason = "minimized";
-                return false;
+                window.maximized_vertically;
+            bool is_tiled = window.get_tile_match () != null;
+            bool is_minimized = window.minimized;
+
+            if (!in_overview) {
+                if (is_fullscreen) {
+                    reason = "fullscreen";
+                    return false;
+                }
+                if (is_maximized) {
+                    reason = "maximized";
+                    return false;
+                }
+                if (is_tiled) {
+                    reason = "tiled";
+                    return false;
+                }
+                if (is_minimized) {
+                    reason = "minimized";
+                    return false;
+                }
             }
 
             if (config.is_excluded (
@@ -229,7 +239,9 @@ namespace GalaRoundedCorners {
                 return false;
             }
 
-            reason = "ok";
+            reason = (in_overview && (is_fullscreen || is_maximized || is_tiled || is_minimized))
+                ? "ok-overview"
+                : "ok";
             return true;
         }
 
@@ -360,7 +372,8 @@ namespace GalaRoundedCorners {
                 0.0f,
                 0.0f,
                 resolved_hilite,
-                inset_px
+                inset_px,
+                manager.overview_active
             );
             effect.queue_repaint ();
         }
@@ -377,6 +390,7 @@ namespace GalaRoundedCorners {
 
     public class WindowTracker : GLib.Object {
         public bool dark_mode { get; set; default = false; }
+        public bool overview_active { get; private set; default = false; }
 
         private unowned Gala.WindowManager wm;
         private unowned Meta.Display display;
@@ -387,10 +401,19 @@ namespace GalaRoundedCorners {
         private ulong window_monitor_id = 0;
         private ulong restacked_id = 0;
         private ulong window_group_added_id = 0;
+        private ulong window_group_vis_id = 0;
+        private ulong ui_group_added_id = 0;
+        private ulong ui_group_removed_id = 0;
+        private ulong mtv_vis_id = 0;
+        private ulong mtv_destroy_id = 0;
+        private ulong overview_vis_id = 0;
+        private ulong overview_destroy_id = 0;
         private ulong comp_wg_added_id = 0;
         private ulong comp_top_wg_added_id = 0;
         private ulong config_changed_id = 0;
 
+        private unowned Clutter.Actor? multitasking_view = null;
+        private unowned Clutter.Actor? window_overview = null;
         private unowned Clutter.Actor? comp_wg = null;
         private unowned Clutter.Actor? comp_top_wg = null;
 
@@ -405,6 +428,13 @@ namespace GalaRoundedCorners {
             window_monitor_id = display.window_entered_monitor.connect (on_window_entered_monitor);
             restacked_id = display.restacked.connect (scan_all_window_actors);
             window_group_added_id = wm.window_group.child_added.connect (on_window_group_child_added);
+            window_group_vis_id = wm.window_group.notify["visible"].connect (update_overview_state);
+
+            if (wm.ui_group != null) {
+                ui_group_added_id = wm.ui_group.child_added.connect (on_ui_group_child_added);
+                ui_group_removed_id = wm.ui_group.child_removed.connect (on_ui_group_child_removed);
+                scan_ui_group_for_overview ();
+            }
 
             unowned Meta.Compositor compositor = display.get_compositor ();
             comp_wg = compositor.get_window_group ();
@@ -416,6 +446,7 @@ namespace GalaRoundedCorners {
                 comp_top_wg_added_id = comp_top_wg.child_added.connect (on_window_group_child_added);
             }
 
+            overview_active = compute_overview_active ();
             scan_all_window_actors ();
         }
 
@@ -455,6 +486,25 @@ namespace GalaRoundedCorners {
             }
             window_group_added_id = 0;
 
+            if (window_group_vis_id != 0 && SignalHandler.is_connected (wm.window_group, window_group_vis_id)) {
+                wm.window_group.disconnect (window_group_vis_id);
+            }
+            window_group_vis_id = 0;
+
+            if (wm.ui_group != null) {
+                if (ui_group_added_id != 0 && SignalHandler.is_connected (wm.ui_group, ui_group_added_id)) {
+                    wm.ui_group.disconnect (ui_group_added_id);
+                }
+                if (ui_group_removed_id != 0 && SignalHandler.is_connected (wm.ui_group, ui_group_removed_id)) {
+                    wm.ui_group.disconnect (ui_group_removed_id);
+                }
+            }
+            ui_group_added_id = 0;
+            ui_group_removed_id = 0;
+
+            unbind_multitasking_view ();
+            unbind_window_overview ();
+
             if (comp_wg != null && comp_wg_added_id != 0 && SignalHandler.is_connected (comp_wg, comp_wg_added_id)) {
                 comp_wg.disconnect (comp_wg_added_id);
             }
@@ -476,6 +526,125 @@ namespace GalaRoundedCorners {
                 tw.dispose_tracking ();
             });
             tracked.remove_all ();
+        }
+
+        private void scan_ui_group_for_overview () {
+            if (wm.ui_group == null) {
+                return;
+            }
+            for (unowned Clutter.Actor? child = wm.ui_group.get_first_child ();
+                 child != null;
+                 child = child.get_next_sibling ()) {
+                maybe_bind_overview_actor (child);
+            }
+        }
+
+        private void on_ui_group_child_added (Clutter.Actor child) {
+            maybe_bind_overview_actor (child);
+            update_overview_state ();
+        }
+
+        private void on_ui_group_child_removed (Clutter.Actor child) {
+            if (child == multitasking_view) {
+                unbind_multitasking_view ();
+                update_overview_state ();
+            } else if (child == window_overview) {
+                unbind_window_overview ();
+                update_overview_state ();
+            }
+        }
+
+        private void maybe_bind_overview_actor (Clutter.Actor child) {
+            string type_name = child.get_type ().name ();
+            if (type_name == "GalaMultitaskingView" && child != multitasking_view) {
+                unbind_multitasking_view ();
+                multitasking_view = child;
+                mtv_vis_id = multitasking_view.notify["visible"].connect (update_overview_state);
+                mtv_destroy_id = multitasking_view.destroy.connect (() => {
+                    mtv_vis_id = 0;
+                    mtv_destroy_id = 0;
+                    multitasking_view = null;
+                    update_overview_state ();
+                });
+            } else if (type_name == "GalaWindowOverview" && child != window_overview) {
+                unbind_window_overview ();
+                window_overview = child;
+                overview_vis_id = window_overview.notify["visible"].connect (update_overview_state);
+                overview_destroy_id = window_overview.destroy.connect (() => {
+                    overview_vis_id = 0;
+                    overview_destroy_id = 0;
+                    window_overview = null;
+                    update_overview_state ();
+                });
+            }
+        }
+
+        private void unbind_multitasking_view () {
+            if (multitasking_view != null) {
+                if (mtv_vis_id != 0 && SignalHandler.is_connected (multitasking_view, mtv_vis_id)) {
+                    multitasking_view.disconnect (mtv_vis_id);
+                }
+                if (mtv_destroy_id != 0 && SignalHandler.is_connected (multitasking_view, mtv_destroy_id)) {
+                    multitasking_view.disconnect (mtv_destroy_id);
+                }
+            }
+            mtv_vis_id = 0;
+            mtv_destroy_id = 0;
+            multitasking_view = null;
+        }
+
+        private void unbind_window_overview () {
+            if (window_overview != null) {
+                if (overview_vis_id != 0 && SignalHandler.is_connected (window_overview, overview_vis_id)) {
+                    window_overview.disconnect (overview_vis_id);
+                }
+                if (overview_destroy_id != 0 && SignalHandler.is_connected (window_overview, overview_destroy_id)) {
+                    window_overview.disconnect (overview_destroy_id);
+                }
+            }
+            overview_vis_id = 0;
+            overview_destroy_id = 0;
+            window_overview = null;
+        }
+
+        private bool compute_overview_active () {
+            if (multitasking_view != null && multitasking_view.visible) {
+                return true;
+            }
+            if (window_overview != null && window_overview.visible) {
+                return true;
+            }
+            if (!wm.window_group.visible) {
+                return true;
+            }
+            return false;
+        }
+
+        private void update_overview_state () {
+            bool active = compute_overview_active ();
+            if (active == overview_active) {
+                return;
+            }
+            overview_active = active;
+            if (config.debug_logging) {
+                message ("gala-rounded-corners[debug]: overview_active=%s (mtv=%s overview=%s wg=%s)",
+                    overview_active ? "true" : "false",
+                    (multitasking_view != null && multitasking_view.visible) ? "vis" : "hid",
+                    (window_overview != null && window_overview.visible) ? "vis" : "hid",
+                    wm.window_group.visible ? "vis" : "hid");
+            }
+            sync_all ();
+            if (overview_active) {
+                if (multitasking_view != null && multitasking_view.visible) {
+                    multitasking_view.queue_redraw ();
+                }
+                if (window_overview != null && window_overview.visible) {
+                    window_overview.queue_redraw ();
+                }
+                if (wm.ui_group != null) {
+                    wm.ui_group.queue_redraw ();
+                }
+            }
         }
 
         private void scan_all_window_actors () {

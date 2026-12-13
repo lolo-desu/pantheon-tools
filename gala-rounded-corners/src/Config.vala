@@ -9,6 +9,7 @@
  *   enabled=true
  *   radius=10
  *   keep_csd_shadows=true
+ *   round_in_overview=true
  *   border_alpha=auto    # or 0.0 .. 1.0 (auto = 0.45 dark / 0.18 light)
  *   debug=false
  *   exclude=com.example.App,another-wm-class
@@ -26,6 +27,7 @@ namespace GalaRoundedCorners {
         public bool enabled { get; private set; default = true; }
         public float radius { get; private set; default = DEFAULT_RADIUS; }
         public bool keep_csd_shadows { get; private set; default = true; }
+        public bool round_in_overview { get; private set; default = true; }
         public float border_alpha { get; private set; default = BORDER_ALPHA_AUTO; }
         public bool debug_logging { get; private set; default = false; }
 
@@ -101,6 +103,7 @@ namespace GalaRoundedCorners {
             enabled = true;
             radius = DEFAULT_RADIUS;
             keep_csd_shadows = true;
+            round_in_overview = true;
             border_alpha = BORDER_ALPHA_AUTO;
             debug_logging = false;
             excluded_classes.remove_all ();
@@ -144,6 +147,9 @@ namespace GalaRoundedCorners {
                             break;
                         case "keep_csd_shadows":
                             keep_csd_shadows = parse_bool (val, true);
+                            break;
+                        case "round_in_overview":
+                            round_in_overview = parse_bool (val, true);
                             break;
                         case "border_alpha":
                             if (val.down () == "auto") {

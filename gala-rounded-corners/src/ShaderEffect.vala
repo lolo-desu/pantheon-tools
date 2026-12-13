@@ -227,6 +227,7 @@ namespace GalaRoundedCorners {
         private float border_b = 0.0f;
         private float hilite_alpha = Config.DEFAULT_DARK_HILITE_ALPHA;
         private float bounds_inset_px = 0.0f;
+        private bool force_linear = false;
 
         private Cogl.Texture2D? offscreen_tex = null;
         private Cogl.Offscreen? offscreen_fb = null;
@@ -264,7 +265,8 @@ namespace GalaRoundedCorners {
             float border_g,
             float border_b,
             float hilite_alpha,
-            float bounds_inset_px
+            float bounds_inset_px,
+            bool force_linear = false
         ) {
             bool dirty = false;
             float clamped_scale = (fallback_scale > 0.25f) ? fallback_scale : 1.0f;
@@ -280,6 +282,10 @@ namespace GalaRoundedCorners {
             }
             if (this.allow_keep_shadow != allow_keep_shadow) {
                 this.allow_keep_shadow = allow_keep_shadow;
+                dirty = true;
+            }
+            if (this.force_linear != force_linear) {
+                this.force_linear = force_linear;
                 dirty = true;
             }
             if (Math.fabsf (this.border_alpha - border_alpha) > 0.001f ||
@@ -556,8 +562,11 @@ namespace GalaRoundedCorners {
             identity.init_identity ();
             offscreen_fb.set_modelview_matrix (identity);
 
-            // NEAREST when pixel-aligned 1:1 (ZERO blur!), LINEAR only during scale/rotate animations
-            bool pixel_aligned = (view != null) && is_unscaled_unrotated (actor);
+            // NEAREST when pixel-aligned 1:1 on desktop (ZERO blur!), LINEAR during scale/rotate
+            // animations OR whenever painted via a Clutter.Clone (e.g. MultitaskingView / WindowOverview)
+            // so downscaled overview cards look silky-smooth instead of aliased.
+            bool in_clone = actor.is_in_clone_paint ();
+            bool pixel_aligned = !in_clone && !force_linear && (view != null) && is_unscaled_unrotated (actor);
             Cogl.PipelineFilter filter = pixel_aligned
                 ? Cogl.PipelineFilter.NEAREST
                 : Cogl.PipelineFilter.LINEAR;

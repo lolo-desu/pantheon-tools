@@ -27,9 +27,10 @@ namespace GalaRoundedCorners {
                 }
             });
 
-            message ("gala-rounded-corners: initialized (radius=%.1fpx, keep_csd_shadows=%s, border_alpha=%.2f, hilite_alpha=%.2f, debug=%s)",
+            message ("gala-rounded-corners: initialized (radius=%.1fpx, keep_csd_shadows=%s, round_in_overview=%s, border_alpha=%.2f, hilite_alpha=%.2f, debug=%s)",
                 config.radius,
                 config.keep_csd_shadows ? "true" : "false",
+                config.round_in_overview ? "true" : "false",
                 config.resolve_border_alpha (tracker.dark_mode),
                 config.resolve_hilite_alpha (tracker.dark_mode),
                 config.debug_logging ? "true" : "false");

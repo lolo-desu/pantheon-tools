@@ -18,7 +18,8 @@ On elementary OS 8 (`io.elementary.stylesheet.*`):
 - **4× RGSS anti-aliased curvature + zero tangent step**: Evaluates exact rounded-rectangle SDF coverage with a 4× Rotated-Grid Supersampling (`±0.375, ±0.125`) kernel that adapts smoothly from razor-sharp axis-aligned straight edges (`0.00px`/`1.00px`) to isotropic `~1.3px` anti-aliasing along 45° corner arcs, with physical-pixel snapped `u_bounds` so there is zero stair-stepping and zero tangent jog.
 - **Continuous Pantheon perimeter border & straight-edge spike elimination**: Strips stray `1px` outer dark borders (such as GTK3 CSD `box-shadow: 0 0 0 1px rgba(0,0,0,0.75)` on Firefox and Steam's `1px` outer black border) uniformly across both straight edges and corners (`rc_pad` 2.0→0.0px, alpha rejection `> 0.55`), and renders a single continuous, 4× RGSS anti-aliased elementary OS 8 perimeter hairline (`0.45` dark / `0.18` light) + subtle dark-mode inner highlight (`0.06`) unbroken around all 4 straight edges and all 4 `10px` corners.
 - **Uniform `10.0px` corner curvature across all toolkits & Steam windows**: Paired with `gtk-3.0/gtk.css` and `gtk-4.0/gtk.css` (`--window-radius: 10px`) plus automatic `1.0`-physical-px outer-rim inset for Steam's borderless `depth=32` XWayland windows (`steam` / `steamwebhelper`), every windowed app — including all Steam main and secondary windows — shares the exact same smooth `10.0px` corner curvature.
-- **200Hz Gaming / Direct Scanout safe**: Completely **removes** (`remove_effect`) the effect whenever a window enters fullscreen, maximized, half-tiled, or minimized state so Mutter 51 Direct Scanout / unredirect works with zero overhead.
+- **Rounded maximized & half-tiled windows in Multitasking View / Window Overview**: Detects `GalaMultitaskingView`, `GalaWindowOverview`, and `wm.window_group` visibility across the full open/idle/close animation. Maximized, half-tiled, fullscreen, and minimized windows immediately receive smooth `10.0px` 4× RGSS rounded corners + Pantheon hairline border (matching floating windows and Gala's `WindowClone` `ShadowEffect`) and switch to `COGL_PIPELINE_FILTER_LINEAR` inside `Clutter.Clone` (`is_in_clone_paint()` / `force_linear`) for crisp downscaled previews.
+- **200Hz Gaming / Direct Scanout safe**: The instant Overview closes back to the normal desktop, the effect is completely **removed** (`remove_effect`) from fullscreen, maximized, half-tiled, and minimized windows (freeing FBO VRAM and preserving square flush edges + 200Hz Mutter 51 Direct Scanout / unredirect with zero overhead).
 - **Live hot-reload config + optional debug logger**: Edit `~/.config/gala-rounded-corners.conf` without restarting Gala (`GLib.FileMonitor`), including `debug=true` to log per-window tracking decisions to `journalctl --user`.
 
 ## Build & Install
@@ -44,6 +45,9 @@ radius=10
 
 # Preserve client-side drop shadows outside frame_rect (default: true)
 keep_csd_shadows=true
+
+# Round maximized/half-tiled/fullscreen windows while in Multitasking View / Window Overview (default: true)
+round_in_overview=true
 
 # Continuous perimeter hairline opacity (default: auto = 0.45 dark / 0.18 light; 0.0 disables)
 border_alpha=auto
