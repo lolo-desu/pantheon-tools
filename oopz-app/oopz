@@ -35,8 +35,13 @@ done
 
 if [[ "${has_ozone_override}" -eq 0 ]]; then
     if [[ -n "${WAYLAND_DISPLAY:-}" && "${ELECTRON_OZONE_PLATFORM_HINT:-}" != "x11" ]]; then
+        # Present Wayland surfaces via wl_shm (--disable-gpu-compositing) to avoid
+        # cross-GPU zwp_linux_dmabuf_v1 import crashes when Gala runs on NVIDIA (renderD128)
+        # while OOPZ renders on AMD iGPU (renderD129). WebGL2/2D canvas/raster/VA-API
+        # still execute on the AMD iGPU with 0 MiB NVIDIA VRAM and native Wayland scaling.
         OZONE_FLAGS+=(
             --ozone-platform=wayland
+            --disable-gpu-compositing
             --enable-wayland-ime
             --wayland-text-input-version=3
         )
