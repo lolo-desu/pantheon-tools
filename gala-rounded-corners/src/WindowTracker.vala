@@ -235,29 +235,33 @@ namespace GalaRoundedCorners {
 
         private void log_debug_state (bool attached, string reason) {
             if (!config.debug_logging) {
+                last_debug_state = "";
                 return;
             }
             Mtk.Rectangle frame = window.get_frame_rect ();
             Mtk.Rectangle buf = window.get_buffer_rect ();
             string wmc = window.get_wm_class () ?? "(null)";
             string appid = window.get_gtk_application_id () ?? "(null)";
-            string state = "%s|%s|%s|%d,%d,%dx%d|%dx%d".printf (
+            float inset_px = compute_window_inset_px ();
+            string state = "%s|%s|%s|%d,%d,%dx%d|%dx%d|%.1f".printf (
                 attached ? "ON" : "OFF",
                 reason,
                 wmc,
                 frame.x, frame.y, frame.width, frame.height,
-                buf.width, buf.height
+                buf.width, buf.height,
+                inset_px
             );
             if (state != last_debug_state) {
                 last_debug_state = state;
                 message (
-                    "gala-rounded-corners[debug]: %s (%s) wm_class=%s app_id=%s type=%d client=%d frame=%d,%d %dx%d buf=%d,%d %dx%d",
+                    "gala-rounded-corners[debug]: %s (%s) wm_class=%s app_id=%s type=%d client=%d inset=%.1fpx frame=%d,%d %dx%d buf=%d,%d %dx%d",
                     attached ? "ATTACHED" : "SKIPPED",
                     reason,
                     wmc,
                     appid,
                     (int) window.get_window_type (),
                     (int) window.get_client_type (),
+                    inset_px,
                     frame.x, frame.y, frame.width, frame.height,
                     buf.x, buf.y, buf.width, buf.height
                 );
@@ -303,6 +307,28 @@ namespace GalaRoundedCorners {
             window_actor = null;
         }
 
+        private float compute_window_inset_px () {
+            // Steam borderless depth=32 XWayland windows (Main, Friends, Settings, Chat)
+            // include a 1px black/transparent outer rim inside frame_rect while drawing their
+            // visible chrome/bevel 1px inward. Insetting bounds by 1.0 physical px strips the
+            // stray black left spike and aligns all Steam windows to the exact 10.0px circle.
+            string? wmc = window.get_wm_class ();
+            if (wmc != null) {
+                string low = wmc.down ();
+                if (low == "steam" || low == "steamwebhelper") {
+                    return 1.0f;
+                }
+            }
+            string? wmi = window.get_wm_class_instance ();
+            if (wmi != null) {
+                string low = wmi.down ();
+                if (low == "steam" || low == "steamwebhelper") {
+                    return 1.0f;
+                }
+            }
+            return 0.0f;
+        }
+
         private void update_style () {
             if (effect == null || window_actor == null || window_actor.is_destroyed ()) {
                 return;
@@ -320,16 +346,21 @@ namespace GalaRoundedCorners {
                 scale = 1.0f;
             }
 
-            float border_rgb = manager.dark_mode ? 1.0f : 0.0f;
+            float resolved_border = config.resolve_border_alpha (manager.dark_mode);
+            float resolved_hilite = config.resolve_hilite_alpha (manager.dark_mode);
+            float inset_px = compute_window_inset_px ();
 
+            // Outer perimeter hairline is crisp dark black (matches elementary OS 8 native window.csd)
             effect.update_style (
                 config.radius,
                 scale,
                 config.keep_csd_shadows,
-                config.border_alpha,
-                border_rgb,
-                border_rgb,
-                border_rgb
+                resolved_border,
+                0.0f,
+                0.0f,
+                0.0f,
+                resolved_hilite,
+                inset_px
             );
             effect.queue_repaint ();
         }

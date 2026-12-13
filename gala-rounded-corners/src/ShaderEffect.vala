@@ -33,8 +33,9 @@ namespace GalaRoundedCorners {
             uniform float u_keep_shadow;
             uniform float u_border_alpha;
             uniform vec3 u_border_color;
+            uniform float u_hilite_alpha;
 
-            // Smooth manual bilinear fetch used ONLY for corner shadow remapping so the
+            // Smooth manual bilinear fetch used ONLY for shadow remapping so the
             // main texture layer can stay COGL_PIPELINE_FILTER_NEAREST (bit-exact interior).
             vec4 gala_rc_tex_bilinear (sampler2D tex_sampler, vec2 uv, vec2 tex_size) {
                 vec2 f = uv * tex_size - vec2 (0.5);
@@ -58,8 +59,9 @@ namespace GalaRoundedCorners {
                     return vec4 (0.0);
                 }
                 vec4 s = gala_rc_tex_bilinear (tex_sampler, uv, tex_size);
-                // Guard against sampling opaque window body / non-shadow decorations
-                if (s.a > 0.72) {
+                // Guard against sampling opaque window body or 1px dark CSD/X11 outlines
+                // (e.g. GTK3 box-shadow 0 0 0 1px rgba(0,0,0,0.75) or Steam 1px black border).
+                if (s.a > 0.55) {
                     return vec4 (0.0);
                 }
                 return s * color_in;
@@ -71,6 +73,49 @@ namespace GalaRoundedCorners {
                 vec2 center = (bounds.xy + bounds.zw) * 0.5;
                 vec2 q = abs (p - center) - (half_size - vec2 (r));
                 return length (max (q, vec2 (0.0))) + min (max (q.x, q.y), 0.0) - r;
+            }
+
+            // 4x Rotated-Grid Supersampled (RGSS) analytical SDF coverage in physical pixels.
+            // Returns vec3(win_cov, stroke_cov, hilite_cov):
+            //   win_cov    : coverage of d <= 0.0px (rounded window silhouette)
+            //   stroke_cov : disjoint coverage of d in [-1.0px, 0.0px] (1px outer dark hairline)
+            //   hilite_cov : disjoint coverage of d in [-2.0px, -1.0px] (1px subtle inner highlight)
+            //
+            // diag_factor is 0.0 on axis-aligned straight edges/tangents (keeping straight edges
+            // razor-sharp 0.00px/1.00px) and 1.0 at 45-degree corner diagonals (matching the
+            // sqrt(2) physical pixel diagonal span for silky, zero-stair-step anti-aliasing).
+            vec3 gala_rc_rgss_coverage (vec2 p, vec4 bounds, float radius, float scale, float diag_factor) {
+                float inv_s = 1.0 / scale;
+                vec2 o0 = vec2 ( 0.375,  0.125) * inv_s;
+                vec2 o1 = vec2 (-0.375, -0.125) * inv_s;
+                vec2 o2 = vec2 (-0.125,  0.375) * inv_s;
+                vec2 o3 = vec2 ( 0.125, -0.375) * inv_s;
+
+                float d0 = gala_rc_sdf (p + o0, bounds, radius) * scale;
+                float d1 = gala_rc_sdf (p + o1, bounds, radius) * scale;
+                float d2 = gala_rc_sdf (p + o2, bounds, radius) * scale;
+                float d3 = gala_rc_sdf (p + o3, bounds, radius) * scale;
+
+                float k = 1.0 / mix (0.25, 0.60, diag_factor);
+                float w0 = clamp (0.5 - d0 * k, 0.0, 1.0);
+                float w1 = clamp (0.5 - d1 * k, 0.0, 1.0);
+                float w2 = clamp (0.5 - d2 * k, 0.0, 1.0);
+                float w3 = clamp (0.5 - d3 * k, 0.0, 1.0);
+
+                float b0 = clamp (0.5 - (d0 + 1.0) * k, 0.0, 1.0);
+                float b1 = clamp (0.5 - (d1 + 1.0) * k, 0.0, 1.0);
+                float b2 = clamp (0.5 - (d2 + 1.0) * k, 0.0, 1.0);
+                float b3 = clamp (0.5 - (d3 + 1.0) * k, 0.0, 1.0);
+
+                float c0 = clamp (0.5 - (d0 + 2.0) * k, 0.0, 1.0);
+                float c1 = clamp (0.5 - (d1 + 2.0) * k, 0.0, 1.0);
+                float c2 = clamp (0.5 - (d2 + 2.0) * k, 0.0, 1.0);
+                float c3 = clamp (0.5 - (d3 + 2.0) * k, 0.0, 1.0);
+
+                float win_cov    = 0.25 * (w0 + w1 + w2 + w3);
+                float stroke_cov = 0.25 * (max (w0 - b0, 0.0) + max (w1 - b1, 0.0) + max (w2 - b2, 0.0) + max (w3 - b3, 0.0));
+                float hilite_cov = 0.25 * (max (b0 - c0, 0.0) + max (b1 - c1, 0.0) + max (b2 - c2, 0.0) + max (b3 - c3, 0.0));
+                return vec3 (win_cov, stroke_cov, hilite_cov);
             }
         """;
 
@@ -84,31 +129,43 @@ namespace GalaRoundedCorners {
                 vec2 rc_inner_half = rc_half - vec2 (rc_r);
                 vec2 rc_q = abs (rc_delta) - rc_inner_half;
 
+                float rc_scale = max (u_scale, 0.5);
                 bool rc_in_corner = (rc_q.x > 0.0 && rc_q.y > 0.0);
-                if (rc_in_corner) {
-                    float rc_scale = max (u_scale, 0.5);
-                    float rc_dist_c = length (rc_q);
-                    float rc_d = rc_dist_c - rc_r;
-                    float rc_d_px = rc_d * rc_scale;
+                float rc_dist_c = rc_in_corner ? length (rc_q) : 0.0;
+                float rc_d = rc_in_corner
+                    ? (rc_dist_c - rc_r)
+                    : (max (rc_q.x, rc_q.y) - rc_r);
+                float rc_d_px = rc_d * rc_scale;
 
-                    if (rc_d_px > -0.5) {
-                        float rc_win_mask = smoothstep (0.5, -0.5, rc_d_px);
+                // Fast path: >99.5% of interior pixels (d_px < -2.75) are untouched (bit-exact NEAREST).
+                // Far exterior shadow pixels outside straight edges (d > 4.5 logical px) also pass through.
+                if (rc_d_px >= -2.75 && (rc_in_corner || rc_d <= 4.5)) {
+                    vec2 rc_dir = rc_in_corner ? (rc_q / max (rc_dist_c, 0.0001)) : vec2 (0.0);
+                    float rc_diag = rc_in_corner ? clamp (2.0 * rc_dir.x * rc_dir.y, 0.0, 1.0) : 0.0;
 
-                        vec4 rc_shadow = vec4 (0.0);
-                        if (u_keep_shadow > 0.5) {
-                            vec2 rc_sign = vec2 (
-                                rc_delta.x < 0.0 ? -1.0 : 1.0,
-                                rc_delta.y < 0.0 ? -1.0 : 1.0
-                            );
+                    vec3 rc_cov = (rc_d_px <= 1.25)
+                        ? gala_rc_rgss_coverage (rc_p, u_bounds, rc_r, rc_scale, rc_diag)
+                        : vec3 (0.0);
+
+                    float rc_win_mask = rc_cov.x;
+                    float rc_stroke_cov = rc_cov.y;
+                    float rc_hilite_cov = rc_cov.z;
+
+                    // Continuous live shadow remapping for both corners AND the 0..4.5px straight-edge
+                    // band so any 1px outer CSS/X11 border spike is stripped uniformly across rc_q == 0.
+                    vec4 rc_shadow = vec4 (0.0);
+                    if (rc_win_mask < 0.999 && u_keep_shadow > 0.5) {
+                        float rc_d_pos = max (rc_d, 0.0);
+                        float rc_pad = mix (2.0, 0.0, clamp (rc_d_pos / 4.5, 0.0, 1.0));
+                        float rc_ds = rc_d_pos + rc_pad;
+
+                        vec2 rc_sign = vec2 (
+                            rc_delta.x < 0.0 ? -1.0 : 1.0,
+                            rc_delta.y < 0.0 ? -1.0 : 1.0
+                        );
+
+                        if (rc_in_corner) {
                             vec2 rc_c = rc_center + rc_sign * rc_inner_half;
-
-                            // Smoothly step past any 1px CSS outline at d=0, decaying to 0.0
-                            // for d >= 3.5px so the remapped corner shadow matches the straight
-                            // edge shadow with zero seam.
-                            float rc_d_pos = max (rc_d, 0.0);
-                            float rc_pad = mix (1.5, 0.0, clamp (rc_d_pos / 3.5, 0.0, 1.0));
-                            float rc_ds = rc_d_pos + rc_pad;
-
                             vec2 rc_ph = vec2 (
                                 rc_sign.x < 0.0 ? (u_bounds.x - rc_ds) : (u_bounds.z + rc_ds),
                                 rc_c.y
@@ -117,41 +174,36 @@ namespace GalaRoundedCorners {
                                 rc_c.x,
                                 rc_sign.y < 0.0 ? (u_bounds.y - rc_ds) : (u_bounds.w + rc_ds)
                             );
-
                             vec4 rc_sh = gala_rc_sample_shadow (cogl_sampler0, rc_ph, u_actor_size, u_tex_size, cogl_color_in);
                             vec4 rc_sv = gala_rc_sample_shadow (cogl_sampler0, rc_pv, u_actor_size, u_tex_size, cogl_color_in);
-
-                            // C1-continuous angular blend (dir.x^2 + dir.y^2 == 1.0)
-                            vec2 rc_dir = rc_q / max (rc_dist_c, 0.0001);
-                            float rc_wy = rc_dir.y * rc_dir.y;
-                            rc_shadow = mix (rc_sh, rc_sv, rc_wy);
+                            rc_shadow = mix (rc_sh, rc_sv, rc_dir.y * rc_dir.y);
+                        } else {
+                            vec2 rc_ps = (rc_q.x > rc_q.y)
+                                ? vec2 (rc_sign.x < 0.0 ? (u_bounds.x - rc_ds) : (u_bounds.z + rc_ds), rc_p.y)
+                                : vec2 (rc_p.x, rc_sign.y < 0.0 ? (u_bounds.y - rc_ds) : (u_bounds.w + rc_ds));
+                            rc_shadow = gala_rc_sample_shadow (cogl_sampler0, rc_ps, u_actor_size, u_tex_size, cogl_color_in);
                         }
-
-                        if (u_border_alpha > 0.001 && rc_d_px <= 0.5) {
-                            float rc_bw = max (1.0, rc_scale);
-                            float rc_inner = smoothstep (-rc_bw - 0.5, -rc_bw + 0.5, rc_d_px);
-                            float rc_ring = rc_inner * rc_win_mask * u_border_alpha * cogl_color_out.a;
-                            cogl_color_out.rgb = mix (cogl_color_out.rgb, u_border_color * cogl_color_out.a, rc_ring);
-                        }
-
-                        // Premultiplied Porter-Duff OVER: clipped window edge over remapped shadow
-                        vec4 rc_win = cogl_color_out * rc_win_mask;
-                        cogl_color_out = rc_win + rc_shadow * (1.0 - rc_win.a);
-                    } else if (u_border_alpha > 0.001) {
-                        float rc_bw = max (1.0, rc_scale);
-                        float rc_inner = smoothstep (-rc_bw - 0.5, -rc_bw + 0.5, rc_d_px);
-                        float rc_ring = rc_inner * u_border_alpha * cogl_color_out.a;
-                        cogl_color_out.rgb = mix (cogl_color_out.rgb, u_border_color * cogl_color_out.a, rc_ring);
                     }
-                } else if (u_border_alpha > 0.001) {
-                    float rc_scale = max (u_scale, 0.5);
-                    float rc_d_px = gala_rc_sdf (rc_p, u_bounds, rc_r) * rc_scale;
-                    if (rc_d_px <= 0.5) {
-                        float rc_inside = smoothstep (0.5, -0.5, rc_d_px);
-                        float rc_bw = max (1.0, rc_scale);
-                        float rc_inner = smoothstep (-rc_bw - 0.5, -rc_bw + 0.5, rc_d_px);
-                        float rc_ring = rc_inner * rc_inside * u_border_alpha * cogl_color_out.a;
-                        cogl_color_out.rgb = mix (cogl_color_out.rgb, u_border_color * cogl_color_out.a, rc_ring);
+
+                    // Unified continuous Pantheon perimeter border (inner subtle highlight + crisp 1px dark hairline)
+                    vec4 rc_win_col = cogl_color_out;
+                    if (rc_win_mask > 0.0005) {
+                        float rc_inv_w = 1.0 / rc_win_mask;
+                        if (u_hilite_alpha > 0.001 && rc_hilite_cov > 0.0005) {
+                            float ha = clamp (rc_hilite_cov * rc_inv_w, 0.0, 1.0) * u_hilite_alpha;
+                            rc_win_col.rgb = mix (rc_win_col.rgb, vec3 (rc_win_col.a), ha);
+                        }
+                        if (u_border_alpha > 0.001 && rc_stroke_cov > 0.0005) {
+                            float ba = clamp (rc_stroke_cov * rc_inv_w, 0.0, 1.0) * u_border_alpha;
+                            rc_win_col.rgb = mix (rc_win_col.rgb, u_border_color * rc_win_col.a, ba);
+                        }
+                    }
+
+                    if (rc_win_mask >= 0.999) {
+                        cogl_color_out = rc_win_col;
+                    } else {
+                        vec4 rc_win = rc_win_col * rc_win_mask;
+                        cogl_color_out = rc_win + rc_shadow * (1.0 - rc_win.a);
                     }
                 }
             }
@@ -169,10 +221,12 @@ namespace GalaRoundedCorners {
         private float radius = Config.DEFAULT_RADIUS;
         private float fallback_scale = 1.0f;
         private bool allow_keep_shadow = true;
-        private float border_alpha = 0.0f;
+        private float border_alpha = Config.DEFAULT_DARK_BORDER_ALPHA;
         private float border_r = 0.0f;
         private float border_g = 0.0f;
         private float border_b = 0.0f;
+        private float hilite_alpha = Config.DEFAULT_DARK_HILITE_ALPHA;
+        private float bounds_inset_px = 0.0f;
 
         private Cogl.Texture2D? offscreen_tex = null;
         private Cogl.Offscreen? offscreen_fb = null;
@@ -190,6 +244,7 @@ namespace GalaRoundedCorners {
         private int loc_keep_shadow = -1;
         private int loc_border_alpha = -1;
         private int loc_border_color = -1;
+        private int loc_hilite_alpha = -1;
 
         public RoundedCornersEffect (Meta.Window? window = null) {
             Object ();
@@ -207,10 +262,13 @@ namespace GalaRoundedCorners {
             float border_alpha,
             float border_r,
             float border_g,
-            float border_b
+            float border_b,
+            float hilite_alpha,
+            float bounds_inset_px
         ) {
             bool dirty = false;
             float clamped_scale = (fallback_scale > 0.25f) ? fallback_scale : 1.0f;
+            float clamped_inset = (bounds_inset_px >= 0.0f) ? bounds_inset_px : 0.0f;
 
             if (Math.fabsf (this.radius - radius) > 0.01f) {
                 this.radius = radius;
@@ -227,11 +285,15 @@ namespace GalaRoundedCorners {
             if (Math.fabsf (this.border_alpha - border_alpha) > 0.001f ||
                 Math.fabsf (this.border_r - border_r) > 0.001f ||
                 Math.fabsf (this.border_g - border_g) > 0.001f ||
-                Math.fabsf (this.border_b - border_b) > 0.001f) {
+                Math.fabsf (this.border_b - border_b) > 0.001f ||
+                Math.fabsf (this.hilite_alpha - hilite_alpha) > 0.001f ||
+                Math.fabsf (this.bounds_inset_px - clamped_inset) > 0.001f) {
                 this.border_alpha = border_alpha;
                 this.border_r = border_r;
                 this.border_g = border_g;
                 this.border_b = border_b;
+                this.hilite_alpha = hilite_alpha;
+                this.bounds_inset_px = clamped_inset;
                 dirty = true;
             }
 
@@ -262,6 +324,7 @@ namespace GalaRoundedCorners {
             loc_keep_shadow = -1;
             loc_border_alpha = -1;
             loc_border_color = -1;
+            loc_hilite_alpha = -1;
         }
 
         private static unowned Cogl.Pipeline get_template_pipeline (Cogl.Context ctx) {
@@ -293,6 +356,7 @@ namespace GalaRoundedCorners {
                 loc_keep_shadow = pipeline.get_uniform_location ("u_keep_shadow");
                 loc_border_alpha = pipeline.get_uniform_location ("u_border_alpha");
                 loc_border_color = pipeline.get_uniform_location ("u_border_color");
+                loc_hilite_alpha = pipeline.get_uniform_location ("u_hilite_alpha");
                 offscreen_fb = null;
                 offscreen_tex = null;
                 cached_tex_w = 0;
@@ -507,10 +571,26 @@ namespace GalaRoundedCorners {
 
             float fbo_w = snap_x2 - snap_x1;
             float fbo_h = snap_y2 - snap_y1;
-            float left = fx1 - snap_x1;
-            float top = fy1 - snap_y1;
-            float right = fx2 - snap_x1;
-            float bottom = fy2 - snap_y1;
+
+            // Snap bounds to exact physical pixel edges (+ optional per-client inset, e.g. 1.0px
+            // for Steam XWayland windows whose frame_rect includes a 1px outer black/transparent rim).
+            // Exact physical pixel snapping keeps straight edges razor-sharp (0.00px drift) and
+            // guarantees zero tangent step at x = bounds.x / y = bounds.y.
+            float left_px = Math.roundf ((fx1 - snap_x1) * view_scale) + bounds_inset_px;
+            float top_px = Math.roundf ((fy1 - snap_y1) * view_scale) + bounds_inset_px;
+            float right_px = Math.roundf ((fx2 - snap_x1) * view_scale) - bounds_inset_px;
+            float bottom_px = Math.roundf ((fy2 - snap_y1) * view_scale) - bounds_inset_px;
+            if (right_px <= left_px + 4.0f || bottom_px <= top_px + 4.0f) {
+                left_px = Math.roundf ((fx1 - snap_x1) * view_scale);
+                top_px = Math.roundf ((fy1 - snap_y1) * view_scale);
+                right_px = Math.roundf ((fx2 - snap_x1) * view_scale);
+                bottom_px = Math.roundf ((fy2 - snap_y1) * view_scale);
+            }
+
+            float left = left_px / view_scale;
+            float top = top_px / view_scale;
+            float right = right_px / view_scale;
+            float bottom = bottom_px / view_scale;
 
             bool has_shadow_margin = allow_keep_shadow && (
                 (left > 1.5f) ||
@@ -551,6 +631,10 @@ namespace GalaRoundedCorners {
             if (loc_border_color >= 0) {
                 float v[3] = { border_r, border_g, border_b };
                 pipeline.set_uniform_float (loc_border_color, 3, 1, v);
+            }
+            if (loc_hilite_alpha >= 0) {
+                float v[1] = { hilite_alpha };
+                pipeline.set_uniform_float (loc_hilite_alpha, 1, 1, v);
             }
 
             var layer_node = new Clutter.LayerNode.to_framebuffer (offscreen_fb, pipeline);

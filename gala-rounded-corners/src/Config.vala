@@ -9,7 +9,7 @@
  *   enabled=true
  *   radius=10
  *   keep_csd_shadows=true
- *   border_alpha=0.0
+ *   border_alpha=auto    # or 0.0 .. 1.0 (auto = 0.45 dark / 0.18 light)
  *   debug=false
  *   exclude=com.example.App,another-wm-class
  */
@@ -18,11 +18,15 @@ namespace GalaRoundedCorners {
 
     public class Config : GLib.Object {
         public const float DEFAULT_RADIUS = 10.0f;
+        public const float BORDER_ALPHA_AUTO = -1.0f;
+        public const float DEFAULT_DARK_BORDER_ALPHA = 0.45f;
+        public const float DEFAULT_LIGHT_BORDER_ALPHA = 0.18f;
+        public const float DEFAULT_DARK_HILITE_ALPHA = 0.06f;
 
         public bool enabled { get; private set; default = true; }
         public float radius { get; private set; default = DEFAULT_RADIUS; }
         public bool keep_csd_shadows { get; private set; default = true; }
-        public float border_alpha { get; private set; default = 0.0f; }
+        public float border_alpha { get; private set; default = BORDER_ALPHA_AUTO; }
         public bool debug_logging { get; private set; default = false; }
 
         public signal void changed ();
@@ -78,11 +82,26 @@ namespace GalaRoundedCorners {
             return false;
         }
 
+        public float resolve_border_alpha (bool dark_mode) {
+            if (border_alpha >= 0.0f) {
+                return border_alpha;
+            }
+            return dark_mode ? DEFAULT_DARK_BORDER_ALPHA : DEFAULT_LIGHT_BORDER_ALPHA;
+        }
+
+        public float resolve_hilite_alpha (bool dark_mode) {
+            // Explicit border_alpha=0 disables perimeter chrome completely
+            if (border_alpha >= 0.0f && border_alpha <= 0.001f) {
+                return 0.0f;
+            }
+            return dark_mode ? DEFAULT_DARK_HILITE_ALPHA : 0.0f;
+        }
+
         private void reset_defaults () {
             enabled = true;
             radius = DEFAULT_RADIUS;
             keep_csd_shadows = true;
-            border_alpha = 0.0f;
+            border_alpha = BORDER_ALPHA_AUTO;
             debug_logging = false;
             excluded_classes.remove_all ();
             foreach (unowned string name in BUILTIN_EXCLUDES) {
@@ -127,9 +146,13 @@ namespace GalaRoundedCorners {
                             keep_csd_shadows = parse_bool (val, true);
                             break;
                         case "border_alpha":
-                            double ba = double.parse (val);
-                            if (ba >= 0.0 && ba <= 1.0) {
-                                border_alpha = (float) ba;
+                            if (val.down () == "auto") {
+                                border_alpha = BORDER_ALPHA_AUTO;
+                            } else {
+                                double ba = double.parse (val);
+                                if (ba >= 0.0 && ba <= 1.0) {
+                                    border_alpha = (float) ba;
+                                }
                             }
                             break;
                         case "debug":
