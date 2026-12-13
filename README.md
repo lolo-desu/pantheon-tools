@@ -1,3 +1,8 @@
+> [!IMPORTANT]
+> **Migrated to [pantheon-plus](https://github.com/lolo-desu/pantheon-plus):** All Pantheon 8 plugins (`gala-kimpanel`, `gala-rounded-corners`, `wingpanel-tray`), GTK4 utilities (`pantheon-clip`, `pantheon-snip`, `pantheon-pin`), and portal patches (`portal-no-flash`) are now consolidated and actively maintained in **[lolo-desu/pantheon-plus](https://github.com/lolo-desu/pantheon-plus)** with full **Arch Linux & Debian** support. The host-specific AMD iGPU Electron wrapper (`oopz-app`) has moved to **[lolo-desu/cachyos-host-config](https://github.com/lolo-desu/cachyos-host-config)**.
+>
+> **项目已整合迁移至 [pantheon-plus](https://github.com/lolo-desu/pantheon-plus)**：本仓库中的所有 Pantheon 8 插件、GTK4 桌面工具与 Portal 补丁现已统一整合至 **[lolo-desu/pantheon-plus](https://github.com/lolo-desu/pantheon-plus)**（支持 Arch 与 Debian）；宿主机 AMD 核显分流封装 `oopz-app` 已移至 **[lolo-desu/cachyos-host-config](https://github.com/lolo-desu/cachyos-host-config)**。本仓库代码保持原样供历史参考。
+
 # pantheon-tools
 
 Native GTK4 utilities crafted for **elementary OS Pantheon 8 (Wayland / Gala)** on Arch Linux / CachyOS.
